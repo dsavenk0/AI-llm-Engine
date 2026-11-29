@@ -215,7 +215,11 @@ class Project:
     def git_status(self):
         if not self.is_repo():
             return {"repo": False}
-        p = self.git("status", "--porcelain=v1", "-z", "-b", check=True)
+        # -uall: a new folder is listed file by file (like VS Code), not as one "packages/" whose diff is empty —
+        # unless that is thousands of files (a build folder nobody ignored): then folders stay folders
+        p = self.git("status", "--porcelain=v1", "-z", "-b", "-uall", check=True)
+        if p.stdout.count("\0?? ") > self.MAX_UNTRACKED:
+            p = self.git("status", "--porcelain=v1", "-z", "-b", check=True)
         lines, items = [], p.stdout.split("\0")
         i = 0
         while i < len(items):
@@ -250,13 +254,15 @@ class Project:
                 "files": files, "remotes": remotes}
 
     MAX_DIFF = 2_000_000
+    MAX_UNTRACKED = 2000
 
     def git_diff(self, rel):
         self.resolve(rel, must_exist=False)
         p = self.git("diff", "HEAD", "--", rel)
-        if not p.stdout.strip():
-            p = self.git("diff", "--no-index", "--", os.devnull, os.path.join(self.root, rel)) \
-                if os.path.exists(os.path.join(self.root, rel)) else p
+        if not p.stdout.strip() and os.path.isfile(os.path.join(self.root, rel)):
+            # a new file: diffed from the project folder with a relative path, so the header reads a/x b/x and not
+            # the whole path on disk
+            p = self.git("diff", "--no-index", "--", os.devnull, rel)
         out = p.stdout
         if len(out) > self.MAX_DIFF:
             out = out[:self.MAX_DIFF] + f"\n… {len(out) - self.MAX_DIFF} more characters of diff not shown\n"
@@ -326,6 +332,16 @@ class Project:
             self.git("rm", "-f", "-q", "--", *remove, check=True)
         if untracked:
             self.git("clean", "-f", "-d", "-q", "--", *untracked, check=True)
+            # a new folder is listed file by file (-uall): the folders those files leave empty go too, as they would
+            # have when it was one "tmp/" entry
+            for rel in untracked:
+                d = os.path.dirname(os.path.join(self.root, rel))
+                while d != self.root and d.startswith(self.root + os.sep):
+                    try:
+                        os.rmdir(d)                       # only an empty folder can be removed
+                    except OSError:
+                        break
+                    d = os.path.dirname(d)
         return wanted
 
     def git_push(self, remote=None, branch=None):

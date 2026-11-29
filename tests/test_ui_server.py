@@ -815,6 +815,19 @@ class TestGit(Base):
         self.assertIn("-    def run(self):", d)
         self.assertIn("brand new", self.call("GET", "/api/git/diff?path=new.txt")[1]["diff"])
 
+    def test_a_new_folder_is_listed_file_by_file_and_its_diff_names_relative_paths(self):
+        # like VS Code: "packages/" used to be one entry whose diff was empty
+        self.put("packages/wifi/Deauth.info", "Name: Deauth\n")
+        self.put("packages/wifi/Karma.info", "Name: Karma\n")
+        _, st = self.call("GET", "/api/git/status")
+        paths = {f["path"]: f["status"] for f in st["files"]}
+        self.assertEqual(paths.get("packages/wifi/Deauth.info"), "untracked")
+        self.assertNotIn("packages/", paths)
+        _, r = self.call("GET", "/api/git/diff?path=packages/wifi/Karma.info")
+        self.assertIn("+Name: Karma", r["diff"])
+        self.assertIn("b/packages/wifi/Karma.info", r["diff"])
+        self.assertNotIn(self.root, r["diff"])                     # no path from the disk in the header
+
     def test_discarding_changes_restores_tracked_deletes_untracked_and_needs_confirmation(self):
         self.put("src/app.py", "broken\n")
         self.put("new.txt", "scratch\n")

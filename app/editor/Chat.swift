@@ -459,8 +459,7 @@ final class ChatStore: ObservableObject {
     /// the clicks — and answered back to the run. The Preview module is switched on if it was off.
     func driveBrowser(id: String, request: String) {
         guard let run = runID else { return }
-        if !ModuleSettings.shared.isOn(.preview) { ModuleSettings.shared.toggle(.preview) }
-        ws.showPanel("preview")
+        ws.showPreviewTab()
         ws.preview.driven = true
         let req = (try? JSONSerialization.jsonObject(with: Data(request.utf8))) as? [String: Any] ?? [:]
         Task { @MainActor in

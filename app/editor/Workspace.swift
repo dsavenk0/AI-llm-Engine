@@ -71,8 +71,20 @@ final class ModuleSettings: ObservableObject {
     }
 }
 
+/// Keys of the tabs that are not files: characters no project path starts with.
+enum TabKeys {
+    static let preview = "\u{1}preview"
+    static func diff(_ path: String) -> String { "\u{1}diff:" + path }
+    static func diffPath(_ key: String) -> String? { key.hasPrefix("\u{1}diff:") ? String(key.dropFirst(6)) : nil }
+}
+
+/// What an editor tab holds: a file of the project, the Preview page, or the changes of a file (a diff).
+enum TabKind: Equatable { case file, preview, diff }
+
 final class OpenFile: ObservableObject, Identifiable {
-    let path: String
+    let path: String                       // the file's path; for the other tabs a key no file can have (TabKeys)
+    var kind: TabKind = .file
+    var title: String?                     // the tab's label when it is not the file's name
     @Published var text: String
     @Published var saved: String
     @Published var mtime: Int64
@@ -216,7 +228,36 @@ final class Workspace: ObservableObject {
         self.enginePort = enginePort
     }
 
-    var active: OpenFile? { open.first { $0.path == activePath } }
+    /// The active tab when it is a file (saving, attaching "the current file", the assistant's "open file" note);
+    /// nil on the Preview or a diff tab.
+    var active: OpenFile? { open.first { $0.path == activePath && $0.kind == .file } }
+    /// The active tab of any kind, for showing it.
+    var activeTab: OpenFile? { open.first { $0.path == activePath } }
+
+    /// The Preview page as an editor tab (the assistant opens it when it checks a page).
+    func showPreviewTab() {
+        if !ModuleSettings.shared.isOn(.preview) { ModuleSettings.shared.toggle(.preview) }
+        if !open.contains(where: { $0.path == TabKeys.preview }) {
+            let t = OpenFile(path: TabKeys.preview, text: "", mtime: 0, language: "", spans: [], outline: [])
+            t.kind = .preview
+            t.title = "Preview"
+            open.append(t)
+        }
+        activePath = TabKeys.preview
+    }
+
+    /// The changes of `path` (a git diff) as an editor tab, refreshed if it is open already.
+    func showDiffTab(_ path: String, diff: String) {
+        let key = TabKeys.diff(path)
+        if let t = open.first(where: { $0.path == key }) { t.text = diff; t.saved = diff }
+        else {
+            let t = OpenFile(path: key, text: diff, mtime: 0, language: "diff", spans: [], outline: [])
+            t.kind = .diff
+            t.title = PathTools.displayName(path) + " (changes)"
+            open.append(t)
+        }
+        activePath = key
+    }
 
     func say(_ text: String, bad: Bool = false) {
         toast = text; toastBad = bad
@@ -489,7 +530,7 @@ final class Workspace: ObservableObject {
             self.git = r.git
             self.say("On branch \(r.branches.current ?? branch)")
             // files on disk may differ now: reload the open ones that have no unsaved work, then the tree
-            for f in self.open where !dirtyOpen.contains(where: { $0.path == f.path }) {
+            for f in self.open where f.kind == .file && !dirtyOpen.contains(where: { $0.path == f.path }) {
                 if let fr: FileResponse = try? await self.backend.get("/api/file?path=\(self.backend.encoded(f.path))"),
                    let t = fr.text { f.text = t; f.saved = t; f.mtime = fr.mtime ?? f.mtime }
                 else { self.open.removeAll { $0.path == f.path } }        // gone on this branch

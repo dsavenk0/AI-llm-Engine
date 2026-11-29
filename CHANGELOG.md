@@ -20,6 +20,10 @@ All notable changes to AI-llm-Engine. Dates are 2026. Russian version: [CHANGELO
   or the chat. The Preview tab also keeps its page when you switch tabs.
 
 ### Changed
+- **Preview, changes and diffs open as editor tabs.** The Preview page is a tab next to your files (beside the
+  chat in the chat layout), not a strip under the editor. The Changes list looks like VS Code's: a new folder is
+  listed file by file, each with an icon for its type, its name first and its folder dimmed, and a U / M / D letter;
+  a click opens the file's changes as a tab with old and new line numbers, instead of a window over the editor.
 - **Auto mode in the code editor runs commands without asking** — every command except the dangerous ones
   (`rm -rf`, `sudo`, `git push`, piping text into a shell…), and it starts dev servers too. It used to ask about any
   command with a pipe or a path, so it differed little from *Edit automatically*. A turn may take 25 steps (was 14).

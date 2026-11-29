@@ -232,10 +232,15 @@ final class EditorModule: NSObject, NSMenuItemValidation {
             if let l = self.value(after: "--layout") { c.ws.mode = l == "ide" ? .ide : .chat }
             if let f = self.value(after: "--open-file") { c.ws.openFile(f) }
             if let b = self.value(after: "--bottom") { c.ws.showPanel(b) }
+            if self.value(after: "--left") == "changes" { c.ws.leftTab = 1; await c.ws.refreshGit() }
+            if let d = self.value(after: "--diff") {                      // a file's changes as an editor tab
+                if let r: DiffResponse = try? await c.ws.backend.get("/api/git/diff?path=\(c.ws.backend.encoded(d))") {
+                    c.ws.showDiffTab(d, diff: r.diff)
+                }
+            }
             if CommandLine.arguments.contains("--all-modules") { ModuleID.allCases.forEach { if !ModuleSettings.shared.isOn($0) { ModuleSettings.shared.toggle($0) } } }
             if let u = self.value(after: "--preview-url") {                // the Preview tab as the assistant drives it
-                if !ModuleSettings.shared.isOn(.preview) { ModuleSettings.shared.toggle(.preview) }
-                c.ws.showPanel("preview")
+                c.ws.showPreviewTab()
                 c.ws.preview.driven = true
                 try? await Task.sleep(nanoseconds: 800_000_000)
                 for cmd: [String: Any] in [["cmd": "open", "url": u], ["cmd": "click", "ref": "e1"]] {
@@ -393,8 +398,7 @@ final class EditorModule: NSObject, NSMenuItemValidation {
     }
     @objc func showProblems() { current?.ws.showPanel("problems") }
     @objc func showBrowser() {                                  // the opt-in Preview module: switching it on shows it
-        if !ModuleSettings.shared.isOn(.preview) { ModuleSettings.shared.toggle(.preview) }
-        current?.ws.showPanel("preview")
+        current?.ws.showPreviewTab()
     }
     @objc func showFiles() {
         guard let c = current else { return }

@@ -213,7 +213,7 @@ private struct Toolbar: View {
                     Toggle(m.title, isOn: Binding(get: { modules.isOn(m) }, set: { _ in
                         modules.toggle(m)
                         // switching one on shows it, so the menu item has a visible effect
-                        if m == .preview, modules.isOn(.preview) { ws.showPanel("preview") }
+                        if m == .preview, modules.isOn(.preview) { ws.showPreviewTab() }
                         if m == .mcp, modules.isOn(.mcp) { ws.showPanel("mcp") }
                         if m == .conductor, modules.isOn(.conductor) { ws.showPanel("conductor") }
                     })).disabled(m == .files)
@@ -304,7 +304,6 @@ private struct BottomPanel: View {
                         color: ws.problemSummary.errors > 0 ? Palette.magenta : Palette.accent)
                 }
                 if modules.isOn(.terminal) { tab("terminal", "Terminal", color: Palette.phosphor) }
-                if modules.isOn(.preview) { tab("preview", "Preview", color: Palette.accent) }
                 if modules.isOn(.mcp) { tab("mcp", "Assistant Tools", color: Palette.accent) }
                 if modules.isOn(.conductor) { tab("conductor", "Conductor", color: Palette.phosphor) }
                 Spacer()
@@ -313,8 +312,6 @@ private struct BottomPanel: View {
             Divider()
             if ws.bottomTab == "terminal", modules.isOn(.terminal) {
                 TerminalPanel(ws: ws)
-            } else if ws.bottomTab == "preview", modules.isOn(.preview) {
-                PreviewPanel(ws: ws)
             } else if ws.bottomTab == "mcp", modules.isOn(.mcp) {
                 ScrollView { MCPSheet(ws: ws) }
             } else if ws.bottomTab == "conductor", modules.isOn(.conductor) {
@@ -484,7 +481,19 @@ private struct ChatRightPanel: View {
     @ObservedObject var modules: ModuleSettings
 
     var body: some View {
-        if let f = ws.active {
+        if let t = ws.activeTab, t.kind != .file {          // the Preview page or a diff, beside the chat
+            VStack(spacing: 0) {
+                HStack {
+                    Button { ws.activePath = nil } label: { Image(systemName: "chevron.left") }.buttonStyle(.plain)
+                    Text(t.title ?? "").bold().lineLimit(1)
+                    Spacer()
+                    Button { ws.mode = .ide } label: { Image(systemName: "arrow.up.right.square") }.buttonStyle(.plain).help("Open in the editor layout")
+                    Button { ws.closeFile(t.path) } label: { Image(systemName: "xmark") }.buttonStyle(.plain)
+                }.padding(8)
+                Divider()
+                TabContent(ws: ws, tab: t)
+            }
+        } else if let f = ws.active {
             VStack(spacing: 0) {
                 HStack {
                     Button { ws.activePath = nil } label: { Image(systemName: "chevron.left") }.buttonStyle(.plain)
@@ -573,7 +582,8 @@ private struct EditorArea: View {
                 }
             }.frame(height: 30).background(Color.primary.opacity(0.04))
             Divider()
-            if let f = ws.active { EditorSurface(ws: ws, file: f) }
+            if let t = ws.activeTab, t.kind != .file { TabContent(ws: ws, tab: t) }
+            else if let f = ws.active { EditorSurface(ws: ws, file: f) }
             else { Text("Pick a file on the left").foregroundColor(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity) }
         }
     }
@@ -584,7 +594,9 @@ private struct TabButton: View {
     @ObservedObject var ws: Workspace
     var body: some View {
         HStack(spacing: 6) {
-            Text(PathTools.displayName(file.path) + (file.dirty ? " ●" : "")).lineLimit(1)
+            if file.kind == .preview { Image(systemName: "globe").font(.caption) }
+            if file.kind == .diff { Image(systemName: "plusminus").font(.caption) }
+            Text((file.title ?? PathTools.displayName(file.path)) + (file.dirty && file.kind == .file ? " ●" : "")).lineLimit(1)
             Button { ws.closeFile(file.path) } label: { Image(systemName: "xmark").font(.caption2) }.buttonStyle(.plain)
         }
         .padding(.horizontal, 10).frame(height: 30)
@@ -636,7 +648,7 @@ private struct ApplySheet: View {
             HStack {
                 Text("File:")
                 Picker("", selection: $target) {
-                    ForEach(ws.open) { Text($0.path).tag($0.path) }
+                    ForEach(ws.open.filter { $0.kind == .file }) { Text($0.path).tag($0.path) }
                 }.labelsHidden()
             }
             if let f = file, let p = pending {
@@ -662,6 +674,20 @@ private struct ApplySheet: View {
             if let h = pending?.hint, ws.open.contains(where: { $0.path == h }) { target = h }
             else if let h = pending?.hint { ws.openFile(h); target = ws.activePath ?? "" }
             else { target = ws.activePath ?? "" }
+        }
+    }
+}
+
+
+/// A tab that is not a file: the Preview page, or the changes of a file.
+private struct TabContent: View {
+    @ObservedObject var ws: Workspace
+    @ObservedObject var tab: OpenFile
+    var body: some View {
+        switch tab.kind {
+        case .preview: PreviewPanel(ws: ws)
+        case .diff: DiffTab(ws: ws, tab: tab)
+        case .file: EmptyView()
         }
     }
 }

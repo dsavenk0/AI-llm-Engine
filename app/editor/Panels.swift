@@ -102,7 +102,7 @@ struct TreeRows: View {
                 if ws.expanded.contains(e.path) { TreeRows(ws: ws, path: e.path, depth: depth + 1) }
             } else {
                 HStack(spacing: 4) {
-                    Image(systemName: "doc.text").foregroundColor(.secondary).frame(width: 16)
+                    FileIcon(name: e.name).frame(width: 16)
                     Text(e.name).lineLimit(1)
                     Spacer()
                     Button { ws.attach(e.path) } label: { Image(systemName: "paperclip") }
@@ -293,7 +293,6 @@ struct GitModuleView: View {
     @ObservedObject var ws: Workspace
     @State private var selected: Set<String> = []
     @State private var message = ""
-    @State private var diff: (path: String, text: String)?
     @State private var busy = false
 
     var body: some View {
@@ -317,16 +316,26 @@ struct GitModuleView: View {
                     Text("Working tree clean").foregroundColor(.secondary).frame(maxWidth: .infinity, minHeight: 60)
                 } else {
                     List(g.files ?? []) { f in
-                        HStack {
+                        // like VS Code: the file's name first, its folder dimmed after it, the status letter at the end
+                        let name = PathTools.displayName(f.path.hasSuffix("/") ? String(f.path.dropLast()) : f.path)
+                        let folder = (f.path as NSString).deletingLastPathComponent
+                        HStack(spacing: 6) {
                             Toggle("", isOn: Binding(get: { selected.contains(f.path) },
                                                      set: { on in if on { selected.insert(f.path) } else { selected.remove(f.path) } }))
                                 .labelsHidden()
-                            Text(label(f.status)).bold().foregroundColor(color(f.status)).frame(width: 14)
-                            Button { showDiff(f.path) } label: { Text(f.path).lineLimit(1) }.buttonStyle(.plain)
-                            Spacer()
+                            FileIcon(name: f.path)
+                            Text(name).lineLimit(1).layoutPriority(1)
+                                .strikethrough(f.status == "deleted", color: .secondary)
+                            Text(folder).font(.caption).foregroundColor(.secondary).lineLimit(1).truncationMode(.head)
+                            Spacer(minLength: 4)
                             Button { ws.discardChanges([f.path]) } label: { Image(systemName: "arrow.uturn.backward") }
                                 .buttonStyle(.plain).foregroundColor(.secondary).help("Discard changes in this file…")
+                            Text(label(f.status)).bold().foregroundColor(color(f.status)).frame(width: 14)
+                                .help(f.status)
                         }
+                        .contentShape(Rectangle())
+                        .onTapGesture { showDiff(f.path) }
+                        .help(f.path)
                     }.listStyle(.plain)
                 }
                 TextField("Commit message", text: $message, axis: .vertical).lineLimit(1...4).textFieldStyle(.roundedBorder)
@@ -344,29 +353,15 @@ struct GitModuleView: View {
         .padding(8)
         .onChange(of: ws.git?.files?.map(\.path) ?? []) { paths in selected = Set(paths) }
         .onAppear { selected = Set(ws.git?.files?.map(\.path) ?? []) }
-        .sheet(isPresented: Binding(get: { diff != nil }, set: { if !$0 { diff = nil } })) {
-            VStack(alignment: .leading) {
-                Text(diff?.path ?? "").font(.headline)
-                ScrollView([.vertical, .horizontal]) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array((diff?.text ?? "").components(separatedBy: "\n").enumerated()), id: \.offset) { _, l in
-                            Text(l.isEmpty ? " " : l).font(.system(size: 12, design: .monospaced))
-                                .foregroundColor(l.hasPrefix("+") ? .green : l.hasPrefix("-") ? .red : .primary)
-                        }
-                    }.textSelection(.enabled)
-                }
-                HStack { Spacer(); Button("Close") { diff = nil }.keyboardShortcut(.cancelAction) }
-            }.padding().frame(minWidth: 640, minHeight: 420)
-        }
     }
 
-    private func label(_ s: String) -> String { ["modified": "M", "added": "A", "deleted": "D", "renamed": "R", "untracked": "?"][s] ?? s }
+    private func label(_ s: String) -> String { ["modified": "M", "added": "A", "deleted": "D", "renamed": "R", "untracked": "U"][s] ?? s }
     private func color(_ s: String) -> Color { s == "deleted" ? .red : s == "modified" ? Palette.yellow : Palette.phosphor }
 
     private func showDiff(_ path: String) {
         ws.guarded("Diff") {
             let r: DiffResponse = try await ws.backend.get("/api/git/diff?path=\(ws.backend.encoded(path))")
-            diff = (path, r.diff.isEmpty ? "No changes" : r.diff)
+            ws.showDiffTab(path, diff: r.diff)
         }
     }
 
@@ -816,5 +811,127 @@ struct PaletteSheet: View {
             }
         }
         .onDisappear { if let m = monitor { NSEvent.removeMonitor(m); monitor = nil } }
+    }
+}
+
+
+/// A small icon for a file by its type (the Files tree and the Changes list), in the manner of VS Code's.
+struct FileIcon: View {
+    let name: String
+    var body: some View {
+        let (symbol, color) = Self.look(name)
+        Image(systemName: symbol).foregroundColor(color).font(.system(size: 11, weight: .semibold)).frame(width: 16)
+    }
+
+    static func look(_ name: String) -> (String, Color) {
+        let ext = (name as NSString).pathExtension.lowercased()
+        let base = (name as NSString).lastPathComponent.lowercased()
+        if name.hasSuffix("/") { return ("folder", Palette.accent) }
+        switch ext {
+        case "sh", "bash", "zsh", "fish", "command": return ("dollarsign", .green)
+        case "html", "htm", "xml", "svg", "vue", "svelte": return ("chevron.left.forwardslash.chevron.right", .orange)
+        case "md", "markdown", "rst", "txt": return ("text.alignleft", Color(red: 0.35, green: 0.6, blue: 0.95))
+        case "js", "mjs", "cjs", "jsx": return ("curlybraces", .yellow)
+        case "ts", "tsx": return ("curlybraces", Color(red: 0.25, green: 0.55, blue: 0.95))
+        case "py": return ("chevron.left.forwardslash.chevron.right", Color(red: 0.3, green: 0.6, blue: 0.9))
+        case "swift": return ("swift", .orange)
+        case "c", "h", "cc", "cpp", "hpp", "m", "mm", "go", "rs", "java", "kt", "rb", "php", "lua":
+            return ("chevron.left.forwardslash.chevron.right", .purple)
+        case "css", "scss", "less": return ("paintbrush", Color(red: 0.4, green: 0.5, blue: 0.95))
+        case "json", "yaml", "yml", "toml", "ini", "conf", "cfg", "plist", "env", "lock": return ("gearshape", .secondary)
+        case "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "heic": return ("photo", .pink)
+        case "pdf": return ("doc.richtext", .red)
+        case "zip", "gz", "tgz", "xz", "bz2", "ipk", "deb", "bin", "img": return ("shippingbox", .brown)
+        default:
+            if base == "makefile" || base == "dockerfile" || base.hasPrefix(".git") { return ("gearshape", .secondary) }
+            return ("doc.text", .secondary)
+        }
+    }
+}
+
+/// The changes of one file as an editor tab: each line with its old and new line numbers, added lines green,
+/// removed lines red, the hunks' headers between them. Opened from the Changes list.
+struct DiffTab: View {
+    @ObservedObject var ws: Workspace
+    @ObservedObject var tab: OpenFile
+
+    struct Row: Identifiable {
+        let id: Int
+        let old: Int?, new: Int?
+        let kind: Character                  // "+", "-", " ", "@" (a hunk header)
+        let text: String
+    }
+
+    /// The diff's lines as rows: the file headers (diff --git, index, ---, +++) left out, numbers counted per hunk.
+    static func rows(_ diff: String) -> [Row] {
+        var out: [Row] = [], old = 0, new = 0, inHunk = false
+        for line in diff.components(separatedBy: "\n") {
+            if line.hasPrefix("@@") {
+                let nums = line.split(separator: " ").dropFirst().prefix(2).map { part in
+                    Int(part.dropFirst().split(separator: ",").first ?? "") ?? 1
+                }
+                old = nums.first ?? 1; new = nums.count > 1 ? nums[1] : 1
+                inHunk = true
+                out.append(Row(id: out.count, old: nil, new: nil, kind: "@", text: line))
+            } else if !inHunk {
+                continue                         // diff --git / index / --- / +++ / new file mode
+            } else if line.hasPrefix("+") {
+                out.append(Row(id: out.count, old: nil, new: new, kind: "+", text: String(line.dropFirst()))); new += 1
+            } else if line.hasPrefix("-") {
+                out.append(Row(id: out.count, old: old, new: nil, kind: "-", text: String(line.dropFirst()))); old += 1
+            } else if line.hasPrefix("\\") {
+                continue                         // "\ No newline at end of file"
+            } else if !line.isEmpty || out.last?.kind != "@" {
+                out.append(Row(id: out.count, old: old, new: new, kind: " ", text: String(line.dropFirst()))); old += 1; new += 1
+            }
+        }
+        while out.last?.kind == " " && out.last?.text.isEmpty == true { out.removeLast() }
+        return out
+    }
+
+    var body: some View {
+        let path = TabKeys.diffPath(tab.path) ?? ""
+        let rows = Self.rows(tab.text)
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                FileIcon(name: path)
+                Text(path).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                Text("+\(rows.filter { $0.kind == "+" }.count)").foregroundColor(.green).font(.caption.monospacedDigit())
+                Text("−\(rows.filter { $0.kind == "-" }.count)").foregroundColor(.red).font(.caption.monospacedDigit())
+                Spacer()
+                if FileManager.default.fileExists(atPath: ws.root + "/" + path) {
+                    Button("Open file") { ws.openFile(path) }.buttonStyle(.borderless).font(.caption)
+                }
+            }.padding(.horizontal, 10).padding(.vertical, 6).background(Palette.panel)
+            Divider()
+            if rows.isEmpty {
+                Text(tab.text.isEmpty ? "No changes to show" : "Nothing to show line by line (a binary or unreadable file)")
+                    .foregroundColor(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                GeometryReader { g in
+                ScrollView([.vertical, .horizontal]) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(rows) { r in
+                            HStack(spacing: 0) {
+                                Text(r.old.map(String.init) ?? "").frame(width: 44, alignment: .trailing).foregroundColor(.secondary)
+                                Text(r.new.map(String.init) ?? "").frame(width: 44, alignment: .trailing).foregroundColor(.secondary)
+                                Text(r.kind == "@" ? "" : String(r.kind)).frame(width: 18)
+                                    .foregroundColor(r.kind == "+" ? .green : r.kind == "-" ? .red : .secondary)
+                                Text(r.text.isEmpty ? " " : r.text).fixedSize(horizontal: true, vertical: false)
+                                    .foregroundColor(r.kind == "@" ? Palette.accent : .primary)
+                            }
+                            .font(.system(size: 12, design: .monospaced))
+                            .padding(.vertical, 1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(r.kind == "+" ? Color.green.opacity(0.14) : r.kind == "-" ? Color.red.opacity(0.14)
+                                        : r.kind == "@" ? Palette.accent.opacity(0.08) : Color.clear)
+                        }
+                    }.textSelection(.enabled).padding(.vertical, 4)
+                    // a two-way scroll view centres what is smaller than it: pin the lines to the top left, full width
+                    .frame(minWidth: g.size.width, minHeight: g.size.height, alignment: .topLeading)
+                }
+                }
+            }
+        }
     }
 }
