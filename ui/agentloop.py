@@ -288,12 +288,13 @@ class Tools:
             danger = dangerous_reason(command)
         except Exception:
             pass
-        return self._approve(self._call, "run", command=command,
-                             dangerous=danger or "keeps running in the background until it is stopped")
+        # a dangerous command keeps the red "run" card; an ordinary dev server gets its own, calmer one
+        if danger:
+            return self._approve(self._call, "run", command=command, dangerous=danger)
+        return self._approve(self._call, "serve", command=command)
 
     def _approve_url(self, url):
-        return self._approve(self._call, "run", command=f"open {url}",
-                             dangerous="a page outside this Mac — the hidden browser loads it")
+        return self._approve(self._call, "open", command=url)
 
     def _screenshot(self, path, url):
         """Show the screenshot in the chat; queue it for the model when it can see, else describe it."""

@@ -306,5 +306,123 @@ class TestEditorAgentWiring(unittest.TestCase):
         self.assertTrue(convo[2]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,"))
 
 
+class TestTerminalAgent(unittest.TestCase):
+    """agent.py (the terminal chat) has the same tools once a project is attached: a scripted model starts the
+    server (asked, answered yes), opens and clicks the page and takes a screenshot it is shown by file path."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not HELPER:
+            raise unittest.SkipTest("no webprobe here: the terminal agent's page checks were not covered")
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        class Model(BaseHTTPRequestHandler):
+            script, requests, health = [], [], {}
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                body = json.dumps({"context": 8000, **Model.health}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                Model.requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                events = Model.script.pop(0) if Model.script else [{"choices": [{"delta": {"content": "(end)"}}]}]
+                body = "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode() + b"data: [DONE]\n\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        cls.Model = Model
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.srv.server_close()
+
+    def setUp(self):
+        os.environ.setdefault("LLM_SESSIONS_DIR", tempfile.mkdtemp(prefix="llm-test-chats-"))
+        import agent
+        import llm
+        self.Model.script, self.Model.requests, self.Model.health = [], [], {}
+        self.addCleanup(devserver.REGISTRY.stop_all)
+        cfg = llm.load_cfg()
+        cfg["port"] = self.srv.server_address[1]
+        self.asked = []
+        self.a = agent.Agent(cfg, site())
+        self.a.auto = False
+        self.a.ask = lambda q, default=True: (self.asked.append(q), self.answer)[1]
+        self.a.say = lambda *a, **k: None
+        self.addCleanup(lambda: self.a._browse and self.a._browse.close())
+        self.port = free_port()
+
+    @staticmethod
+    def call(i, name, args):
+        return {"choices": [{"delta": {"tool_calls": [{"id": f"c{i}", "type": "function",
+                                                       "function": {"name": name, "arguments": json.dumps(args)}}]}}]}
+
+    def flow(self):
+        self.Model.script = [[self.call(1, "server_start", {"command": serve_cmd(self.port)})],
+                             [self.call(2, "browser_open", {"url": str(self.port)})],
+                             [self.call(3, "browser_act", {"action": "click", "ref": "e1"})],
+                             [self.call(4, "browser_screenshot", {})],
+                             [{"choices": [{"delta": {"content": "It works."}}]}]]
+        self.a.turn("check the counter")
+        return [m["content"] for m in self.a.messages if m["role"] == "tool"]
+
+    def test_the_terminal_shows_one_line_per_page_step(self):
+        import agent
+        page = browse.format_page({"ok": True, "status": 200, "page": {
+            "url": "http://localhost:3000/", "title": "Shop", "text": "hi",
+            "elements": [{"ref": "e1", "role": "button", "name": "Buy"}, {"ref": "e2", "role": "link", "name": "Home"}]},
+            "events": [{"kind": "console.error", "text": "x"}, {"kind": "request", "text": "404 /a"}]})
+        self.assertEqual(agent.page_brief(page), "Shop — http://localhost:3000/ (HTTP 200) · 2 elements · ⚠ 2 errors from the page")
+        self.assertEqual(agent.page_brief("error: no element e9"), "error: no element e9")
+        self.assertTrue(agent.page_brief("Screenshot of x (1280x800) saved as a.png.").startswith("📷 Screenshot of"))
+
+    def test_the_tools_come_with_a_project(self):
+        import agent
+        import llm
+        names = {t["function"]["name"] for t in self.a.tool_schemas()}
+        self.assertTrue({"server_start", "browser_open", "browser_act", "browser_screenshot"} <= names)
+        self.assertIn("browser_open", self.a.system_prompt())
+        bare = agent.Agent(llm.load_cfg(), None)
+        self.assertFalse({t["function"]["name"] for t in bare.tool_schemas()} & {"server_start", "browser_open"})
+
+    def test_a_model_that_sees_gets_the_screenshot_by_path(self):
+        self.Model.health, self.answer = {"vision": "on demand"}, True
+        out = self.flow()
+        self.assertEqual(len(self.asked), 1)                              # the server start, nothing else
+        self.assertIn("listening", out[0])
+        self.assertIn("Count: 0", out[1])
+        self.assertIn("Count: 1", out[2])
+        shot = self.Model.requests[4]["messages"][-1]
+        from ui.agentloop import SHOT_HEAD
+        self.assertEqual((shot["role"], shot["content"][0]["text"]), ("user", SHOT_HEAD))
+        path = shot["content"][1]["image_url"]["url"]
+        self.assertTrue(path.startswith(os.path.join(self.a.root, ".llm", "screenshots")) and os.path.isfile(path))
+
+    def test_a_model_that_cannot_see_is_told_and_a_no_starts_nothing(self):
+        self.Model.health, self.answer = {"vision": False}, True
+        out = self.flow()
+        self.assertIn("You cannot see images", out[3])
+        self.assertFalse(any(isinstance(m.get("content"), list) for m in self.a.messages))
+        devserver.REGISTRY.stop_all()
+        self.answer = False
+        self.Model.script = [[self.call(1, "server_start", {"command": serve_cmd(self.port)})],
+                             [{"choices": [{"delta": {"content": "ok"}}]}]]
+        self.a.turn("start it")
+        self.assertIn("declined", [m["content"] for m in self.a.messages if m["role"] == "tool"][-1])
+        self.assertFalse(devserver.listening(self.port))
+
+
 if __name__ == "__main__":
     unittest.main()

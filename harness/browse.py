@@ -395,8 +395,19 @@ class Session:
         return {name: (schema(name), getattr(self, name)) for name in SCHEMAS}
 
 
+_AVAILABLE = None
+
+
 def available():
-    """Can pages be opened here at all (macOS, and the helper is built or can be)?"""
+    """Can pages be opened here at all (macOS, and the helper is built or can be)? Asked on every model step, so
+    the answer is kept for the process."""
+    global _AVAILABLE
+    if _AVAILABLE is None:
+        _AVAILABLE = _available()
+    return _AVAILABLE
+
+
+def _available():
     if platform.system() != "Darwin":
         return False
     try:

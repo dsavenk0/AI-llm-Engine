@@ -130,6 +130,28 @@ def read_only(command):
     return True
 
 
+def page_brief(result):
+    """One line for the terminal about what a page/server tool did — the model gets the whole text."""
+    lines = result.splitlines()
+    if not lines:
+        return ""
+    head = lines[0]
+    if head.startswith("Page: "):
+        elements = sum(1 for ln in lines if re.match(r"  e\d+ ", ln))
+        try:
+            reported = len(lines) - lines.index("The page reported:") - 1
+        except ValueError:
+            reported = 0
+        tail = f" · {elements} " + T("elements") + (" · ⚠ " + T("{n} errors from the page").format(n=reported)
+                                                      if reported else "")
+        return head[len("Page: "):] + tail
+    if head.startswith("[") and len(lines) > 1:            # server_start: "[1] cmd — running at …" + its state
+        return head + " · " + lines[1]
+    if head.startswith("Screenshot of"):
+        return "📷 " + head
+    return head[:200]
+
+
 def command_kind(command):
     """What "a" (yes until the chat ends) covers: the program, with its subcommand for the tools that take one
     (`npm test`, `git add`, `python -m pytest`, `python build.py`); a chained or piped command, only itself."""
@@ -317,6 +339,8 @@ class Agent:
         self.messages = [{"role": "system", "content": self.system_prompt()}] + [dict(m) for m in self.chat.messages]
         self.extra = {}              # optional tools from harness modules: name -> (schema, callable)
         self.web_allowed = None      # None = ask once per session before anything leaves the machine
+        self._browse = None          # the dev-server and hidden-browser tools of the attached project (browser())
+        self.shots = []              # screenshots of this reply, shown to the model after its tool results
         self.mcp, self.mcp_failed, self.mcp_ok = [], {}, {}
         self.prompt_tokens = 0       # size of the last prompt, from the server's usage report
         self.context = (llm.health(cfg) or {}).get("context") or 0
@@ -341,8 +365,12 @@ class Agent:
         own = f"\n\n{own}" if own else ""
         if self.root is None:
             return CHAT_SYSTEM.format(attach=ATTACH_HINT.format(here=self.here)) + own + skills.system_block(None)
-        return (SYSTEM.format(root=self.root) + own + memory.system_block(self.root) + skills.system_block(self.root)
-                + projectmap.system_block(self.root) + memory.session_block(self.root))
+        note = ""
+        if self.browser() is not None:
+            from ui.agentloop import BROWSER_NOTE
+            note = "\n" + BROWSER_NOTE.strip()
+        return (SYSTEM.format(root=self.root) + note + own + memory.system_block(self.root)
+                + skills.system_block(self.root) + projectmap.system_block(self.root) + memory.session_block(self.root))
 
     def use_profile(self, system="", params=None):
         self.profile_system, self.params = system or "", dict(params or {})
@@ -397,6 +425,58 @@ class Agent:
             self.say(DIM(T("Notes saved to {p}").format(p=os.path.relpath(path, self.root))))
         return bool(path)
 
+    # ── checking a web page: a dev server in the background, a hidden WebKit page (harness/browse.py) ──
+    def browser(self):
+        """The browser tools of the attached project (one session per project), or None: no project, or no page
+        helper on this machine."""
+        current = getattr(self, "_browse", None)       # (asked for by the system prompt while __init__ runs)
+        if self.root is None:
+            return None
+        if current is not None and current.root == self.root:
+            return current
+        from harness import browse
+        if not browse.available():
+            return None
+        if current is not None:
+            current.close()
+        self._browse = browse.Session(self.root, approve_command=self.approve_server,
+                                      approve_url=lambda url: self.allow_web(T("open {url}").format(url=url)),
+                                      on_screenshot=self.screenshot_taken)
+        return self._browse
+
+    def approve_server(self, command):
+        self.say(CY("$ " + command) + DIM("  (" + T("in the background") + ")"))
+        why = dangerous_reason(command)
+        if why:
+            return self.confirm(T("⚠ This {why} — run it anyway?").format(why=why), force=True)
+        kind = command_kind(command)
+        return self.confirm(T("Start this server in the background?"), kind=("run", kind), label=f"`{kind}`")
+
+    def screenshot_taken(self, path, url):
+        """A screenshot: the path is shown here; a model that sees images gets the picture after this reply's tool
+        results, one that does not gets what the on-device recogniser read in it."""
+        if (llm.health(self.cfg) or {}).get("vision"):
+            self.shots.append(path)
+            return "The screenshot is attached to the next message — look at it."
+        from harness import browse
+        seen = browse.describe_image(path)
+        return ("You cannot see images; what the on-device recogniser found in it:\n" + seen if seen else
+                "You cannot see images and nothing could be recognised in it: judge by the page text and elements.")
+
+    def show_shots(self):
+        """Put this reply's screenshots in front of the model, by file path (the saved chat stays small). Only
+        the newest stays: an earlier screenshot message becomes a short note."""
+        from ui.agentloop import SHOT_GONE, SHOT_HEAD
+        paths, self.shots = self.shots, []
+        if not paths:
+            return
+        for m in self.messages:
+            if m.get("role") == "user" and isinstance(m.get("content"), list) and any(
+                    p.get("type") == "text" and p.get("text") == SHOT_HEAD for p in m["content"]):
+                m["content"] = SHOT_GONE
+        self.messages.append({"role": "user", "content": [{"type": "text", "text": SHOT_HEAD}] + [
+            {"type": "image_url", "image_url": {"url": p}} for p in paths if os.path.isfile(p)]})
+
     def tool_schemas(self):
         own = TOOLS if self.root else [ATTACH_TOOL]
         media = [llm.IMAGE_TOOL]
@@ -407,7 +487,9 @@ class Agent:
         except Exception:
             pass
         mine = [run_agent_tool(self.root), SAVE_AGENT_TOOL]
-        return own + skills.TOOLS + mine + media + [schema for schema, _ in self.extra.values()]
+        page = self.browser()
+        pages = [schema for schema, _ in page.tools().values()] if page is not None else []
+        return own + skills.TOOLS + mine + media + [schema for schema, _ in self.extra.values()] + pages
 
     def allow_web(self, what):
         if self.batch and not self.auto:
@@ -782,6 +864,9 @@ class Agent:
 
     def call_tool(self, name, args):
         fn = getattr(self, "t_" + name, None) or (self.extra.get(name) or (None, None))[1]
+        page_tool = fn is None and name.startswith(("browser_", "server_")) and self.browser() is not None
+        if page_tool:
+            fn = (self.browser().tools().get(name) or (None, None))[1]
         if fn is None:
             return f"error: unknown tool {name}"
         try:
@@ -790,6 +875,8 @@ class Agent:
             out = f"error: bad arguments: {e}"
         except (OSError, ValueError, RuntimeError, re.error) as e:
             out = f"error: {e}"
+        if page_tool and fn is not None:
+            self.say(DIM("  " + page_brief(out)))
         if len(out) > MAX_TOOL_OUTPUT:
             out = out[:MAX_TOOL_OUTPUT] + f"\n… [truncated, {len(out)} chars total]"
         return out
@@ -986,6 +1073,7 @@ class Agent:
                         return
                     self.messages.append({"role": "tool", "tool_call_id": c["id"], "content": result})
                     self.persist()
+                self.show_shots()
             self.say(Y(T("{n} steps so far.").format(n=steps)))
             try:
                 go_on = not self.batch and sys.stdin.isatty() and self.ask(T("Keep going?"), False)

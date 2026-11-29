@@ -601,7 +601,7 @@ class TestBrowserCheck(Base):
 
         def react(ev, run_id):
             if ev["type"] == "approval":
-                self.assertEqual((ev["kind"], ev["command"]), ("run", self.serve(self.port)))
+                self.assertEqual((ev["kind"], ev["command"]), ("serve", self.serve(self.port)))
                 self.answer(run_id, "approval", ev["id"], approve=True)
         return self.agent("check that the counter button works", react=react)
 

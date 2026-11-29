@@ -8,6 +8,28 @@ struct ApprovalInfo: Codable, Equatable {
     var path: String?, old: String?, new: String?, command: String?, dangerous: String?
     /// Plan Mode's own approval (the plan text, not a file/command) — same card, different body and labels.
     var isPlanApproval: Bool { kind == "plan" }
+    /// A command-like card: a command to run, a dev server to start in the background, a page off this Mac to open.
+    /// None of them changes a file, so approving one does not reload the editor.
+    var isCommandLike: Bool { kind == "run" || kind == "serve" || kind == "open" }
+    var title: String {
+        switch kind {
+        case "run": return "Run a command?"
+        case "serve": return "Start a server in the background?"
+        case "open": return "Open a page outside this Mac?"
+        case "plan": return "Proceed with this plan?"
+        case "write": return "Write \(path ?? "")?"
+        default: return "Edit \(path ?? "")?"
+        }
+    }
+    var icon: String {
+        switch kind {
+        case "run": return "terminal"
+        case "serve": return "play.circle"
+        case "open": return "globe"
+        case "plan": return "list.bullet.clipboard"
+        default: return "pencil.line"
+        }
+    }
 }
 struct QuestionInfo: Codable, Equatable {
     var id: String, question: String, options: [String]
@@ -437,7 +459,7 @@ final class ChatStore: ObservableObject {
         mark(item.id, approve ? "Approved" : "Rejected")
         ws.guarded("Answer") { try await self.ws.backend.post("/api/agent/answer",
                                                               body: ["run": run, "kind": "approval", "id": a.id, "approve": approve]) }
-        if approve, a.kind != "run" { Task { try? await Task.sleep(nanoseconds: 700_000_000)
+        if approve, !a.isCommandLike { Task { try? await Task.sleep(nanoseconds: 700_000_000)
                                         await ws.refreshGit(); reloadOpen(a.path) } }
     }
 
@@ -791,13 +813,12 @@ struct ApprovalCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Image(systemName: a.kind == "run" ? "terminal" : (a.isPlanApproval ? "list.bullet.clipboard" : "pencil.line"))
-                Text(a.kind == "run" ? "Run a command?" : (a.isPlanApproval ? "Proceed with this plan?"
-                     : "\(a.kind == "write" ? "Write" : "Edit") \(a.path ?? "")?")).font(.headline)
+                Image(systemName: a.icon)
+                Text(a.title).font(.headline)
                 Spacer()
                 if let d = a.dangerous { Text("⚠ \(d)").font(.caption).bold().foregroundColor(.red) }
             }
-            if a.kind == "run" {
+            if a.isCommandLike {
                 Text(a.command ?? "").font(.system(size: 12, design: .monospaced)).padding(6)
                     .frame(maxWidth: .infinity, alignment: .leading).background(Color.black.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
             } else if a.isPlanApproval {
