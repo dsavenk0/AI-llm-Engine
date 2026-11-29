@@ -66,6 +66,11 @@ check(img == .image(id: "i1", path: ".llm/images/a.png", prompt: "a fox"), "imag
 check(AgentEvent.parse(line: #"data: {"type":"image"}"#) == nil, "image event without a path")
 var pics = ActivityCounts(); pics.add(category: "image")
 eq(pics.summary(), "Generated 1 image", "images are counted")
+var page = ActivityCounts(); ["browser", "browser", "command"].forEach { page.add(category: $0) }
+eq(page.summary(), "Checked the page in 2 steps, ran 1 command", "browser steps are counted")
+let oldCounts = #"{"searches":1,"explores":0,"reads":0,"edits":0,"commands":0,"questions":0,"webs":0,"images":0}"#
+let decoded = try? JSONDecoder().decode(ActivityCounts.self, from: Data(oldCounts.utf8))
+check(decoded?.searches == 1 && decoded?.pages == nil, "counts saved before browser steps still decode")
 
 // The exact card shown by Chat must progress in place, ignore another call, finish once, and disappear on failure.
 var card = ImageCardState(callID: "i1", prompt: "a fox")

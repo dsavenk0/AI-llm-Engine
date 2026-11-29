@@ -106,6 +106,7 @@ struct ImageCardState: Codable, Equatable {
 
 struct ActivityCounts: Equatable, Codable {
     var searches = 0, explores = 0, reads = 0, edits = 0, commands = 0, questions = 0, webs = 0, images = 0
+    var pages: Int?                 // steps in the hidden browser; optional so chats saved before it still decode
 
     mutating func add(category: String) {
         switch category {
@@ -117,6 +118,7 @@ struct ActivityCounts: Equatable, Codable {
         case "question": questions += 1
         case "web": webs += 1
         case "image": images += 1
+        case "browser": pages = (pages ?? 0) + 1
         default: break
         }
     }
@@ -132,6 +134,7 @@ struct ActivityCounts: Equatable, Codable {
         if !looked.isEmpty { parts.append("Explored " + looked.joined(separator: ", ")) }
         if let w = n(webs, "web request", "web requests") { parts.append("made " + w) }
         if let i = n(images, "image", "images") { parts.append("generated " + i) }
+        if let p = n(pages ?? 0, "step", "steps") { parts.append("checked the page in " + p) }
         if let e = n(edits, "edit", "edits") { parts.append("made " + e) }
         if let c = n(commands, "command", "commands") { parts.append("ran " + c) }
         if parts.isEmpty { return "" }

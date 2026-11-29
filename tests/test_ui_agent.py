@@ -572,3 +572,74 @@ class TestKnowledge(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestBrowserCheck(Base):
+    """The editor agent checks a web page end to end: a real dev server (its start approved), the real hidden
+    WebKit page, a click, and a screenshot the model is shown — or told about, when it cannot see images."""
+
+    def setUp(self):
+        super().setUp()
+        from harness import browse, devserver
+        try:
+            if not browse.helper_path():
+                self.skipTest("no webprobe (not macOS or no swiftc): the editor's browser check was not covered")
+        except browse.BrowserError as e:
+            self.skipTest(f"webprobe could not be built: {e}")
+        from tests.test_browse import PAGE, free_port, serve_cmd
+        with open(os.path.join(self.root, "index.html"), "w") as f:
+            f.write(PAGE)
+        self.port, self.serve = free_port(), serve_cmd
+        self.addCleanup(devserver.REGISTRY.stop_all)
+
+    def flow(self):
+        ScriptedEngine.script = [[text("Starting the site. "), call(1, "server_start", {"command": self.serve(self.port)})],
+                                 [call(2, "browser_open", {"url": str(self.port)})],
+                                 [call(3, "browser_act", {"action": "click", "ref": "e1"})],
+                                 [call(4, "browser_screenshot", {})],
+                                 [text("The counter works.")]]
+
+        def react(ev, run_id):
+            if ev["type"] == "approval":
+                self.assertEqual((ev["kind"], ev["command"]), ("run", self.serve(self.port)))
+                self.answer(run_id, "approval", ev["id"], approve=True)
+        return self.agent("check that the counter button works", react=react)
+
+    def test_the_model_runs_clicks_and_sees_the_page(self):
+        ScriptedEngine.health = {"vision": "on demand"}
+        ev = self.flow()
+        self.assertEqual(ev[-1]["type"], "done")
+        self.assertEqual([(e["name"], e["category"]) for e in ev if e["type"] == "tool"],
+                         [("server_start", "command"), ("browser_open", "browser"), ("browser_act", "browser"),
+                          ("browser_screenshot", "browser")])
+        self.assertTrue(all(e["ok"] for e in ev if e["type"] == "tool_result"), ev)
+        shot = next(e for e in ev if e["type"] == "image")
+        self.assertTrue(shot["path"].startswith(".llm/screenshots/shot-"))
+        self.assertTrue(os.path.isfile(os.path.join(self.root, shot["path"])))
+        tool = lambda i: [m["content"] for m in ScriptedEngine.seen[i]["messages"] if m["role"] == "tool"][-1]
+        self.assertIn("listening", tool(1))
+        self.assertIn("Count: 0", tool(2))
+        self.assertIn("console.error: boom: broken", tool(2))
+        self.assertIn("Count: 1", tool(3))
+        last = ScriptedEngine.seen[4]["messages"][-1]                  # the screenshot, in front of the model
+        self.assertEqual(last["role"], "user")
+        self.assertEqual(last["content"][0]["text"], agentloop.SHOT_HEAD)
+        self.assertTrue(last["content"][1]["image_url"]["url"].startswith("data:image/png;base64,"))
+        self.assertIn("server_start", [t["function"]["name"] for t in ScriptedEngine.seen[0]["tools"]])
+
+    def test_a_model_that_cannot_see_is_told_so_instead_of_getting_the_image(self):
+        ScriptedEngine.health = {"vision": False}
+        ev = self.flow()
+        self.assertEqual(ev[-1]["type"], "done")
+        self.assertIn("You cannot see images", [m["content"] for m in ScriptedEngine.seen[4]["messages"]
+                                                if m["role"] == "tool"][-1])
+        self.assertFalse(any(isinstance(m.get("content"), list) for m in ScriptedEngine.seen[4]["messages"]))
+
+    def test_a_declined_server_start_runs_nothing(self):
+        from harness import devserver
+        ScriptedEngine.script = [[call(1, "server_start", {"command": self.serve(self.port)})], [text("ok")]]
+        ev = self.agent("run it", react=lambda e, r: e["type"] == "approval" and
+                        self.answer(r, "approval", e["id"], approve=False))
+        self.assertEqual(ev[-1]["type"], "done")
+        self.assertIn("declined", [m["content"] for m in ScriptedEngine.seen[1]["messages"] if m["role"] == "tool"][-1])
+        self.assertFalse(devserver.listening(self.port))

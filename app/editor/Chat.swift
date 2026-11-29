@@ -681,7 +681,7 @@ struct GeneratedImage: View {
                     }
                     .buttonStyle(.borderless)
                     .font(.caption)
-                    .help("Save the generated PNG somewhere else")
+                    .help("Save the PNG somewhere else")
                 }
             }
         }

@@ -624,6 +624,17 @@ Changes/git, Assistant, Problems, Terminal). Its theme is LLMBar's theme, one se
   …, reading <sites>, checking what is missing, then how many pages were read and sources found).
 - **Pictures:** the assistant can draw (`generate_image`). On first use Chat asks before preparing MFLUX and fitting
   model weights; a skeleton reports progress, then becomes the downloadable picture saved under `.llm/images/`.
+- **Checking a web page:** asked to check an interface, the assistant runs it and uses it like a person.
+  `server_start` starts the dev server in the background — it asks first, like any command — waits until it listens
+  and keeps its log (`server_logs`); servers end with `server_stop`, after 30 idle minutes, or with the editor, even if
+  it is killed. `browser_open` loads the page in a hidden WebKit view (`app/webprobe`, no window on screen, cookies in
+  memory only) and returns its visible text, its interactive elements as refs (`e1`, `e2`…) and what it reported:
+  console errors, uncaught exceptions, failed requests. `browser_act` clicks, types (with Enter), presses keys,
+  scrolls, goes back or reloads, then reads the page again; `browser_screenshot` saves a PNG under
+  `.llm/screenshots/`, shows it in the conversation and to a model that can see images — one that cannot gets what
+  the on-device OCR reads in it. Pages on this Mac (`localhost`, `127.0.0.1`, `*.localhost`, project files) open
+  freely; any other address asks. Plan mode only looks (open, screenshot, logs). The page helper ships with the app;
+  a source checkout builds it on first use with `swiftc`.
 - **Skills:** the same saved skills as the terminal agent (`/skills`, `/skill show|new|save|rm`, `$name` in the
   message box, or ask in words); a save shows the skill as an approval card first, a deletion always asks.
 - **Assistant tools (MCP)** (opt-in module, *Assistant Tools (MCP)* in the Modules menu): connect MCP servers so the

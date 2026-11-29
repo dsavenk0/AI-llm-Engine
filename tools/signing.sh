@@ -138,8 +138,11 @@ signing_app() {
       signing_code "$lib" >/dev/null
     done < <(find "$app/Contents" \( -name "*.dylib" -o -name "*.so" \) -print0 2>/dev/null)
   fi
-  [ -e "$app/Contents/Resources/llm/bin/ocr" ] && signing_code "$app/Contents/Resources/llm/bin/ocr" \
-    "$([ "$SIGN_MODE" = "developer-id" ] && echo "$app_ent")"
+  local helper
+  for helper in ocr webprobe; do
+    [ -e "$app/Contents/Resources/llm/bin/$helper" ] && signing_code "$app/Contents/Resources/llm/bin/$helper" \
+      "$([ "$SIGN_MODE" = "developer-id" ] && echo "$app_ent")"
+  done
   local item path ent
   for item in ${SIGN_NESTED[@]+"${SIGN_NESTED[@]}"}; do
     path="${item%%|*}"; ent="${item#*|}"
