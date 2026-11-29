@@ -243,6 +243,8 @@ final class Backend: @unchecked Sendable {
                active: [String: Any]? = nil, knowledge: [String: Any]? = nil) -> AsyncThrowingStream<AgentEvent, Error> {
         var body: [String: Any] = ["messages": messages, "attachments": attachments, "inline": inline, "images": images,
                                    "think": think, "auto_edit": autoEdit, "web": web,
+                                   // the assistant's browser tools drive this editor's Preview tab (PageDriver)
+                                   "preview": true,
                                    "mode": mode ?? (autoEdit ? "edit" : "manual"),
                                    "effort": effort ?? "", "active": active ?? [:]]
         if let knowledge { body["knowledge"] = knowledge }        // absent when Knowledge is off for the chat

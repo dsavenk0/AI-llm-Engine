@@ -574,23 +574,28 @@ if __name__ == "__main__":
     unittest.main()
 
 
+def page_project(case):
+    """The test project gets a small web app; skipped where webprobe cannot run (it is the page in these tests)."""
+    from harness import browse, devserver
+    try:
+        if not browse.helper_path():
+            case.skipTest("no webprobe (not macOS or no swiftc): the editor's browser check was not covered")
+    except browse.BrowserError as e:
+        case.skipTest(f"webprobe could not be built: {e}")
+    from tests.test_browse import PAGE, free_port, serve_cmd
+    with open(os.path.join(case.root, "index.html"), "w") as f:
+        f.write(PAGE)
+    case.port, case.serve = free_port(), serve_cmd
+    case.addCleanup(devserver.REGISTRY.stop_all)
+
+
 class TestBrowserCheck(Base):
     """The editor agent checks a web page end to end: a real dev server (its start approved), the real hidden
     WebKit page, a click, and a screenshot the model is shown — or told about, when it cannot see images."""
 
     def setUp(self):
         super().setUp()
-        from harness import browse, devserver
-        try:
-            if not browse.helper_path():
-                self.skipTest("no webprobe (not macOS or no swiftc): the editor's browser check was not covered")
-        except browse.BrowserError as e:
-            self.skipTest(f"webprobe could not be built: {e}")
-        from tests.test_browse import PAGE, free_port, serve_cmd
-        with open(os.path.join(self.root, "index.html"), "w") as f:
-            f.write(PAGE)
-        self.port, self.serve = free_port(), serve_cmd
-        self.addCleanup(devserver.REGISTRY.stop_all)
+        page_project(self)
 
     def flow(self):
         ScriptedEngine.script = [[text("Starting the site. "), call(1, "server_start", {"command": self.serve(self.port)})],
@@ -643,3 +648,56 @@ class TestBrowserCheck(Base):
         self.assertEqual(ev[-1]["type"], "done")
         self.assertIn("declined", [m["content"] for m in ScriptedEngine.seen[1]["messages"] if m["role"] == "tool"][-1])
         self.assertFalse(devserver.listening(self.port))
+
+
+
+class TestPreviewBridge(Base):
+    """With "preview": true (the code editor), the page is the editor's Preview tab: each browser request goes to the
+    client as a `browser_request` event and its answer comes back through /api/agent/answer. Here the test is the
+    editor, running each request on a real PageDriver (webprobe is built from the same app/core/PageDriver.swift)."""
+
+    def setUp(self):
+        super().setUp()
+        page_project(self)
+
+    def flow_preview(self):
+        from harness import browse
+        page = browse.Browser()
+        self.addCleanup(page.close)
+        self.requests = []
+        ScriptedEngine.script = [[call(1, "server_start", {"command": self.serve(self.port)})],
+                                 [call(2, "browser_open", {"url": str(self.port)})],
+                                 [call(3, "browser_act", {"action": "click", "ref": "e1"})],
+                                 [call(4, "browser_screenshot", {})],
+                                 [text("The counter works.")]]
+
+        def react(ev, run_id):
+            if ev["type"] == "approval":
+                self.answer(run_id, "approval", ev["id"], approve=True)
+            if ev["type"] == "browser_request":
+                self.requests.append((ev["cmd"], ev["args"]))
+                result = page.request(ev["cmd"], **ev["args"])
+                result.pop("id", None)
+                self.answer(run_id, "browser", ev["id"], result=result)
+        return self.agent("check the counter", react=react, preview=True)
+
+    def test_the_editor_runs_the_page_and_the_model_gets_its_answers(self):
+        ScriptedEngine.health = {"vision": "on demand"}
+        ev = self.flow_preview()
+        self.assertEqual(ev[-1]["type"], "done")
+        self.assertEqual([c for c, _ in self.requests], ["open", "click", "screenshot"])
+        self.assertEqual(self.requests[1][1], {"ref": "e1"})
+        tool = lambda i: [m["content"] for m in ScriptedEngine.seen[i]["messages"] if m["role"] == "tool"][-1]
+        self.assertIn("Count: 0", tool(2))
+        self.assertIn("Count: 1", tool(3))
+        self.assertTrue(any(e["type"] == "image" for e in ev))
+        self.assertEqual(ScriptedEngine.seen[4]["messages"][-1]["content"][0]["text"], agentloop.SHOT_HEAD)
+
+    def test_an_editor_that_does_not_answer_ends_in_an_error_not_a_hang(self):
+        from harness import browse
+        ScriptedEngine.script = [[call(1, "browser_open", {"url": "http://localhost:1/"})], [text("ok")]]
+        with mock.patch.object(browse.RemoteBrowser, "ANSWER_SLACK", -45):      # 45 s page timeout → 0.5 s here
+            ev = self.agent("open it", preview=True)                            # nobody answers the request
+        self.assertEqual(ev[-1]["type"], "done")
+        self.assertEqual([e["cmd"] for e in ev if e["type"] == "browser_request"], ["open"])
+        self.assertIn("did not answer", [m["content"] for m in ScriptedEngine.seen[1]["messages"] if m["role"] == "tool"][-1])

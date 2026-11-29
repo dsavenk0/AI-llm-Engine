@@ -303,7 +303,7 @@ final class ChatStore: ObservableObject {
 
     private func run(history: [[String: String]], attached: [String], inline: [InlineFile], pictures: [Picture],
                      active: [String: Any]? = nil) async {
-        defer { busy = false; runID = nil; save() }
+        defer { busy = false; runID = nil; ws.preview.driven = false; save() }
         // nil unless this chat ticked libraries or has files of its own: then the request is what it always was
         let knowledge = currentID.flatMap { id in current?.knowledgeChoice.requestField(chatID: id.uuidString) }
         do {
@@ -375,6 +375,7 @@ final class ChatStore: ObservableObject {
     }
 
     private func apply(_ ev: AgentEvent) {
+        if case .browserRequest(let id, let request) = ev { driveBrowser(id: id, request: request); return }
         mutate { s in
             func lastIs(_ k: ChatItem.Kind) -> Bool { s.items.last?.kind == k }
             @discardableResult func applyImage(_ event: AgentEvent) -> Bool {
@@ -445,11 +446,34 @@ final class ChatStore: ObservableObject {
                 s.items.append(ChatItem(kind: .activity,
                                         text: "Knowledge: \(sources.count) source\(sources.count == 1 ? "" : "s")",
                                         steps: sources))
-            case .done: break
+            case .done, .browserRequest: break
             case .error(let m): s.items.append(ChatItem(kind: .error, text: m))
             }
         }
         saveThrottled()               // keep the partial answer on disk as it streams in
+    }
+
+    // MARK: the assistant drives the Preview page
+
+    /// One request of the assistant's browser tools, run on the Preview tab's own page — shown, so the user watches
+    /// the clicks — and answered back to the run. The Preview module is switched on if it was off.
+    func driveBrowser(id: String, request: String) {
+        guard let run = runID else { return }
+        if !ModuleSettings.shared.isOn(.preview) { ModuleSettings.shared.toggle(.preview) }
+        ws.showPanel("preview")
+        ws.preview.driven = true
+        let req = (try? JSONSerialization.jsonObject(with: Data(request.utf8))) as? [String: Any] ?? [:]
+        Task { @MainActor in
+            for _ in 0..<40 where ws.preview.web?.window == nil {          // the panel puts the page on screen
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            ws.preview.agentDriver().enqueue(req) { reply in
+                self.ws.guarded("Preview") {
+                    try await self.ws.backend.post("/api/agent/answer",
+                                                   body: ["run": run, "kind": "browser", "id": id, "result": reply])
+                }
+            }
+        }
     }
 
     // MARK: answering cards

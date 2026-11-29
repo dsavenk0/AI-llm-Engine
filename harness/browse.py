@@ -25,7 +25,8 @@ import urllib.parse
 from harness import devserver
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))      # repo root, or Resources/llm in the app
-SOURCE = os.path.join(HERE, "app", "webprobe", "main.swift")
+SOURCES = [os.path.join(HERE, "app", "webprobe", "main.swift"), os.path.join(HERE, "app", "core", "PageDriver.swift")]
+SOURCE = SOURCES[0]
 TEXT_BUDGET = 3000          # characters of page text in a tool result
 MAX_ELEMENTS = 80           # elements listed in a tool result
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "[::1]"}
@@ -42,12 +43,13 @@ def helper_path(build=True):
     if p and os.access(p, os.X_OK):
         return p
     out = os.path.join(HERE, "bin", "webprobe")
-    if os.access(out, os.X_OK) and (not os.path.exists(SOURCE) or os.path.getmtime(out) >= os.path.getmtime(SOURCE)):
+    newest = max((os.path.getmtime(s) for s in SOURCES if os.path.exists(s)), default=0)
+    if os.access(out, os.X_OK) and os.path.getmtime(out) >= newest:
         return out
     if not build or not os.path.exists(SOURCE) or not shutil.which("swiftc"):
         return out if os.access(out, os.X_OK) else None
     os.makedirs(os.path.dirname(out), exist_ok=True)
-    r = subprocess.run(["swiftc", "-O", "-target", f"{platform.machine()}-apple-macos13.0", "-o", out, SOURCE],
+    r = subprocess.run(["swiftc", "-O", "-target", f"{platform.machine()}-apple-macos13.0", "-o", out, *SOURCES],
                        capture_output=True, text=True, timeout=600)
     if r.returncode != 0:
         raise BrowserError("could not build the page helper: " + (r.stderr or r.stdout)[-400:])
@@ -152,6 +154,32 @@ class Browser:
             p.kill()
             p.wait()
         p.stdout.close()
+
+
+class RemoteBrowser:
+    """The editor's Preview tab as the page: each request goes to the editor as a `browser_request` event, runs on
+    the page the user watches (app/core/PageDriver.swift, the same driver as webprobe) and comes back through the
+    run's answers — the way approvals do (ui/agentloop.py Run.wait)."""
+
+    ANSWER_SLACK = 15           # seconds over the page's own timeout: the editor may first open the tab
+
+    def __init__(self, run, emit):
+        self.run, self.emit = run, emit
+        self._n = 0
+
+    def request(self, cmd, timeout=60, **args):
+        self._n += 1
+        rid = f"b{self._n}"
+        self.emit({"type": "browser_request", "id": rid, "cmd": cmd, "args": args})
+        wait = max(0.5, timeout + self.ANSWER_SLACK)
+        reply = self.run.wait("browser:" + rid, timeout=wait)
+        if reply is None:
+            raise BrowserError("the editor's Preview did not answer" + (" (the run was stopped)" if self.run.cancelled
+                                                                         else f" within {wait:g} s"))
+        return reply
+
+    def close(self):
+        pass
 
 
 def _events(events):

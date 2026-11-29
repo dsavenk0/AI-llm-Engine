@@ -628,8 +628,9 @@ Changes/git, Assistant, Problems, Terminal). Its theme is LLMBar's theme, one se
 - **Checking a web page:** asked to check an interface, the assistant runs it and uses it like a person.
   `server_start` starts the dev server in the background — it asks first, like any command — waits until it listens
   and keeps its log (`server_logs`); servers end with `server_stop`, after 30 idle minutes, or with the editor, even if
-  it is killed. `browser_open` loads the page in a hidden WebKit view (`app/webprobe`, no window on screen, cookies in
-  memory only) and returns its visible text, its interactive elements as refs (`e1`, `e2`…) and what it reported:
+  it is killed. `browser_open` loads the page in the editor's **Preview** tab — the tab opens by itself, shows an
+  *Assistant* badge, and every click flashes on the page, so you watch the check as it happens (the terminal chat
+  uses a hidden WebKit view instead, `app/webprobe`; both run `app/core/PageDriver.swift`) — and returns its visible text, its interactive elements as refs (`e1`, `e2`…) and what it reported:
   console errors, uncaught exceptions, failed requests. `browser_act` clicks, types (with Enter), presses keys,
   scrolls, goes back or reloads, then reads the page again; `browser_screenshot` saves a PNG under
   `.llm/screenshots/`, shows it in the conversation and to a model that can see images — one that cannot gets what

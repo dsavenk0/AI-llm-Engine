@@ -18,6 +18,8 @@ enum AgentEvent: Equatable {
     case image(id: String, path: String, prompt: String) // a picture generated and saved in the project
     case note(String)                                 // a remark for the person (not part of the conversation)
     case knowledge([String])                          // the knowledge sources this reply was given ("a.pdf, p. 3")
+    case browserRequest(id: String, request: String)  // the assistant drives the Preview page: one PageDriver request
+                                                      // as JSON ({"cmd": "click", "ref": "e3"}), answered by id
     case done
     case error(String)
 
@@ -55,6 +57,12 @@ enum AgentEvent: Equatable {
             return .webProgress(id: s("id") ?? "", stage: s("stage") ?? "", detail: s("detail") ?? "",
                                 read: obj["read"] as? Int ?? 0, found: obj["found"] as? Int ?? 0, state: s("state") ?? "")
         case "knowledge": return .knowledge(obj["sources"] as? [String] ?? [])
+        case "browser_request":
+            guard let id = s("id"), let cmd = s("cmd") else { return nil }
+            var req = obj["args"] as? [String: Any] ?? [:]
+            req["cmd"] = cmd
+            guard let json = try? JSONSerialization.data(withJSONObject: req, options: [.sortedKeys]) else { return nil }
+            return .browserRequest(id: id, request: String(decoding: json, as: UTF8.self))
         case "done": return .done
         case "error": return .error(s("message") ?? "error")
         default: return nil

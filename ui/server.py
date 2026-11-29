@@ -739,7 +739,13 @@ class Handler(BaseHTTPRequestHandler):
         run = agentloop.RUNS.get(body.get("run", ""))
         if run is None:
             return self._error(404, "no such run (it may have finished)")
-        key = ("approval:" if body.get("kind") == "approval" else "question:") + str(body.get("id", ""))
+        kind = body.get("kind")
+        if kind == "browser":                 # a Preview page request's result (harness/browse.py RemoteBrowser)
+            result = body.get("result")
+            run.answer("browser:" + str(body.get("id", "")),
+                       result if isinstance(result, dict) else {"ok": False, "error": "the editor sent no result"})
+            return self._json(200, {"ok": True})
+        key = ("approval:" if kind == "approval" else "question:") + str(body.get("id", ""))
         run.answer(key, {"approve": bool(body.get("approve")), "text": body.get("text", "")})
         return self._json(200, {"ok": True})
 
@@ -823,7 +829,8 @@ class Handler(BaseHTTPRequestHandler):
                                            auto_edit=bool(body.get("auto_edit")), system_extra=extra,
                                            web=bool(body.get("web")), mode=body.get("mode"),
                                            effort=effort if re.fullmatch(r"[a-z]{2,10}", str(effort or "")) else None,
-                                           lite=agentloop.is_tiny(self.server.endpoint))
+                                           lite=agentloop.is_tiny(self.server.endpoint),
+                                           preview=bool(body.get("preview")))
             if finished:
                 emit({"type": "done"})
         except RuntimeError as e:

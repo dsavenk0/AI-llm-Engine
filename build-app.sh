@@ -67,7 +67,8 @@ mkdir -p "$APP/Contents/Resources/llm/bin"
 swiftc -O -target "$(uname -m)-apple-macos13.0" -o "$APP/Contents/Resources/llm/bin/ocr" "$ROOT/app/ocr/main.swift"
 
 echo "▸ Page helper (hidden WebKit for the agent's browser checks)…"
-swiftc -O -target "$(uname -m)-apple-macos13.0" -o "$APP/Contents/Resources/llm/bin/webprobe" "$ROOT/app/webprobe/main.swift"
+swiftc -O -target "$(uname -m)-apple-macos13.0" -o "$APP/Contents/Resources/llm/bin/webprobe" "$ROOT/app/webprobe/main.swift" \
+  "$ROOT/app/core/PageDriver.swift"
 
 echo "▸ Browser automation helper…"
 # A separate app bundle gets the macOS Accessibility grant.  The extension never runs it: only the local

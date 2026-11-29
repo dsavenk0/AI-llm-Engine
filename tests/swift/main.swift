@@ -64,6 +64,9 @@ check(progress == .imageProgress(id: "i1", text: "Downloading model…"), "image
 let img = AgentEvent.parse(line: #"data: {"type":"image","id":"i1","path":".llm/images/a.png","prompt":"a fox"}"#)
 check(img == .image(id: "i1", path: ".llm/images/a.png", prompt: "a fox"), "image event")
 check(AgentEvent.parse(line: #"data: {"type":"image"}"#) == nil, "image event without a path")
+let br = AgentEvent.parse(line: #"data: {"type":"browser_request","id":"b1","cmd":"click","args":{"ref":"e3"}}"#)
+eq(br, .browserRequest(id: "b1", request: #"{"cmd":"click","ref":"e3"}"#), "a browser request carries its command and args")
+check(AgentEvent.parse(line: #"data: {"type":"browser_request","cmd":"open"}"#) == nil, "a browser request needs an id")
 var pics = ActivityCounts(); pics.add(category: "image")
 eq(pics.summary(), "Generated 1 image", "images are counted")
 var page = ActivityCounts(); ["browser", "browser", "command"].forEach { page.add(category: $0) }

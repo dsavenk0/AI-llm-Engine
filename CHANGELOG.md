@@ -13,10 +13,11 @@ All notable changes to AI-llm-Engine. Dates are 2026. Russian version: [CHANGELO
 - A model whose weights are stored rotated is checked before it starts: if it rotates different weights than the
   engine would, the model list says which one, instead of the model answering nonsense.
 - **The code editor's assistant — and the terminal chat, once a project is attached — can check the web page it
-  builds.** It starts the dev server, opens the page in a hidden browser, clicks and types like a user, takes
-  screenshots it looks at, and reports what the page logged: console errors, crashes, failed requests. Starting a
-  server asks first; pages outside your Mac ask too; nothing opens on screen, and the servers it starts stop with the
-  editor or the chat.
+  builds.** It starts the dev server, opens the page, clicks and types like a user, takes screenshots it looks at,
+  and reports what the page logged: console errors, crashes, failed requests. In the editor this happens in the
+  Preview tab, which opens by itself and flashes each click, so you watch the check; the terminal chat uses a hidden
+  page. Starting a server asks first, pages outside your Mac ask too, and the servers it starts stop with the editor
+  or the chat. The Preview tab also keeps its page when you switch tabs.
 
 ### Changed
 - **The terminal chat asks less.** Commands that only read — `ls`, `cat`, `grep`, `find`, `git status`, `git diff`,

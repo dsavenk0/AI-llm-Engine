@@ -247,12 +247,14 @@ def _short(text, n=300):
 
 class Tools:
     def __init__(self, project, run, emit, auto_edit=False, web=False, images=None, mode=None, mcp_servers=(),
-                 model=None, browser=False, vision=False):
+                 model=None, browser=False, vision=False, preview=False):
         """`images`: the Endpoint of the engine when image generation is ready there, else None.
         `mode`: manual | edit | plan | auto (see MODES); None keeps the old `auto_edit` switch.
         `mcp_servers`: connected MCP servers whose tools the assistant may call (each call is approved).
         `browser`: the dev-server and hidden-browser tools (harness/browse.py); `vision`: the model sees images,
-        so a screenshot is shown to it (else it gets what the on-device recogniser read in the picture)."""
+        so a screenshot is shown to it (else it gets what the on-device recogniser read in the picture);
+        `preview`: the client is the code editor, whose Preview tab is the page (the user watches it) — else a
+        hidden webprobe page."""
         self.mode = mode if mode in MODES else ("edit" if auto_edit else "manual")
         self.P, self.run, self.emit = project, run, emit
         self.auto = self.mode in ("edit", "auto")          # file edits are applied without asking
@@ -277,7 +279,8 @@ class Tools:
         if browser:
             from harness import browse as _browse
             self.browser = _browse.Session(project.root, approve_command=self._approve_server,
-                                           approve_url=self._approve_url, on_screenshot=self._screenshot)
+                                           approve_url=self._approve_url, on_screenshot=self._screenshot,
+                                           browser=_browse.RemoteBrowser(run, emit) if preview else None)
             self.browser_tools = self.browser.tools()
 
     # ---- the dev server and the hidden browser (harness/browse.py)
@@ -799,9 +802,10 @@ def connect_mcp(project):
 
 
 def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=False, system_extra="", web=False,
-              mode=None, effort=None, lite=False):
+              mode=None, effort=None, lite=False, preview=False):
     """True when the model finished; False when the loop ended on an error event (already emitted).
-    `lite`: a tiny model — a short prompt and no tools, a plain chat that answers about what is attached."""
+    `lite`: a tiny model — a short prompt and no tools, a plain chat that answers about what is attached.
+    `preview`: the code editor asked for its Preview tab to be the page the browser tools drive."""
     mcp_servers, mcp_failed = ([], {}) if lite else connect_mcp(project)
     # web_research plans its queries with the model already loaded — one short call at a time, between turns
     model = (lambda messages, max_tokens: complete(engine_port, messages, max_tokens)) if web and not lite else None
@@ -809,12 +813,12 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
     if not lite:
         try:
             from harness import browse as _browse
-            browser = _browse.available()
+            browser = preview or _browse.available()        # the editor's own page needs no helper
         except Exception:
             browser = False
     tools = Tools(project, run, emit, auto_edit, web, images=_images_endpoint(engine_port), mode=mode,
                   mcp_servers=mcp_servers, model=model, browser=browser,
-                  vision=browser and sees_images(engine_port))
+                  vision=browser and sees_images(engine_port), preview=preview)
     run.on_finish = tools.close
     if mcp_servers or mcp_failed:
         on = sum(len(s.enabled_tools()) for s in mcp_servers)

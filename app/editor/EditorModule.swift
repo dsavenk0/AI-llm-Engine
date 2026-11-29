@@ -233,6 +233,16 @@ final class EditorModule: NSObject, NSMenuItemValidation {
             if let f = self.value(after: "--open-file") { c.ws.openFile(f) }
             if let b = self.value(after: "--bottom") { c.ws.showPanel(b) }
             if CommandLine.arguments.contains("--all-modules") { ModuleID.allCases.forEach { if !ModuleSettings.shared.isOn($0) { ModuleSettings.shared.toggle($0) } } }
+            if let u = self.value(after: "--preview-url") {                // the Preview tab as the assistant drives it
+                if !ModuleSettings.shared.isOn(.preview) { ModuleSettings.shared.toggle(.preview) }
+                c.ws.showPanel("preview")
+                c.ws.preview.driven = true
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                for cmd: [String: Any] in [["cmd": "open", "url": u], ["cmd": "click", "ref": "e1"]] {
+                    _ = await withCheckedContinuation { cont in c.ws.preview.agentDriver().enqueue(cmd) { cont.resume(returning: $0) } }
+                }
+                try? await Task.sleep(nanoseconds: 150_000_000)            // the click's flash is still on screen
+            }
             try? await Task.sleep(nanoseconds: 2_500_000_000)
             if let z = self.value(after: "--resize") {                      // widen/narrow after the file is shown
                 let p = z.split(separator: "x").compactMap { Double($0) }
@@ -306,6 +316,21 @@ final class EditorModule: NSObject, NSMenuItemValidation {
                 } else { print("WINDOW-CAPTURE failed") }
             }
             view.cacheDisplay(in: view.bounds, to: rep)
+            // a web page is drawn by WebKit's own process, which cacheDisplay does not see: paint its snapshot in place
+            if let web = c.ws.preview.web, web.window === c.window, !web.isHidden {
+                let image: NSImage? = await withCheckedContinuation { cont in
+                    web.takeSnapshot(with: nil) { img, _ in cont.resume(returning: img) }
+                }
+                if let image {
+                    let frame = web.convert(web.bounds, to: view)
+                    NSGraphicsContext.saveGraphicsState()
+                    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+                    let flipped = view.isFlipped ? NSRect(x: frame.minX, y: view.bounds.height - frame.maxY,
+                                                          width: frame.width, height: frame.height) : frame
+                    image.draw(in: flipped)
+                    NSGraphicsContext.restoreGraphicsState()
+                }
+            }
             guard let png = rep.representation(using: .png, properties: [:]) else { exit(4) }
             try? png.write(to: URL(fileURLWithPath: path))
             print("SNAPSHOT \(path) \(Int(view.bounds.width))x\(Int(view.bounds.height))")

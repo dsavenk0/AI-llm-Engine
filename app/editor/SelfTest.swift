@@ -161,6 +161,33 @@ func runSelfTest(_ ws: Workspace, root: String) {
         let round = (try? JSONEncoder().encode([withChoice])).flatMap { try? JSONDecoder().decode([ChatSession].self, from: $0) }
         check(round?.first?.knowledge == [3] && round?.first?.knowledgeChat == true, "the knowledge choice is saved with the chat")
 
+        // the assistant's browser tools on the Preview tab's own page (PageDriver): open, read, click, what it logged
+        let page = NSTemporaryDirectory() + "llm-selftest-page.html"
+        try? """
+        <!doctype html><title>Probe</title><p id="c">Count: 0</p><button onclick="document.getElementById('c').textContent='Count: 1'">Increment</button>
+        <script>console.error('selftest boom')</script>
+        """.write(toFile: page, atomically: true, encoding: .utf8)
+        let shown = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600), styleMask: [.borderless],
+                             backing: .buffered, defer: false)                // the panel's place: a laid-out page
+        shown.contentView = ws.preview.ensureWeb()
+        @MainActor func drive(_ req: [String: Any]) async -> [String: Any] {
+            await withCheckedContinuation { cont in ws.preview.agentDriver().enqueue(req) { cont.resume(returning: $0) } }
+        }
+        let opened = await drive(["cmd": "open", "url": URL(fileURLWithPath: page).absoluteString])
+        let snap = opened["page"] as? [String: Any]
+        let elements = snap?["elements"] as? [[String: Any]] ?? []
+        let events = (opened["events"] as? [[String: Any]] ?? []).compactMap { $0["text"] as? String }
+        check(opened["ok"] as? Bool == true && snap?["title"] as? String == "Probe", "the preview page opens for the assistant")
+        check(elements.first?["name"] as? String == "Increment", "its button is offered as e1: \(elements)")
+        check(events.contains { $0.contains("selftest boom") }, "the page's console error is reported: \(events)")
+        let clicked = await drive(["cmd": "click", "ref": "e1"])
+        check(((clicked["page"] as? [String: Any])?["text"] as? String ?? "").contains("Count: 1"), "a click works on it")
+        check(ws.preview.address.hasSuffix("llm-selftest-page.html"), "the Preview's address follows: \(ws.preview.address)")
+        let missing = await drive(["cmd": "open", "url": "http://127.0.0.1:9/"])
+        check(missing["ok"] as? Bool == false, "a page that does not load is an error: \(missing["error"] ?? "")")
+        let sized = await drive(["cmd": "resize", "width": 390, "height": 844])
+        check((sized["note"] as? String ?? "").contains("keeps the size"), "the preview keeps the user's size")
+
         ws.shutdown()
         print(failures.isEmpty ? "SELFTEST OK" : "SELFTEST FAILED: \(failures.count)")
         exit(failures.isEmpty ? 0 : 1)

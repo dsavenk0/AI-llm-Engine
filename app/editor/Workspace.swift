@@ -101,6 +101,9 @@ final class Workspace: ObservableObject {
     var enginePort: Int
 
     @Published var root = ""
+    /// The Preview tab's page — kept here, not in the panel, so the assistant can drive it and a tab switch does
+    /// not reload it.
+    let preview = PreviewModel()
     @Published var projectName = ""
     @Published var starting = true
     @Published var fatal: String?
