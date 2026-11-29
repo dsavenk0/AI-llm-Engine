@@ -35,6 +35,49 @@ def call_key(name, args):
         return name + repr(args)
 
 
+WARN_FAILS = 3            # the same tool failing on the same target this many times in a row: tell the model to stop
+STOP_FAILS = 5            # … this many: end the turn and hand it back to the user
+
+
+class Failures:
+    """Failures of the same tool on the same target in a row — an edit whose snippet keeps not matching, a path
+    that keeps not existing. Each attempt differs a little, so `same_calls` never sees them; a small model then
+    retries for the whole step budget without noticing. `record` returns how many such failures are in a row."""
+
+    def __init__(self):
+        self.key, self.count = None, 0
+
+    def record(self, name, args, failed):
+        target = next((str(args.get(k)) for k in ("path", "command", "url", "ref") if args.get(k)), "")
+        key = (name, target)
+        if not failed:
+            if key == self.key:
+                self.key, self.count = None, 0
+            return 0
+        self.count = self.count + 1 if key == self.key else 1
+        self.key = key
+        return self.count
+
+    @staticmethod
+    def note(name, target, count):
+        """What the model is told on top of the error after WARN_FAILS failures in a row."""
+        return (f"\n\n[This is failure {count} in a row of {name} on {target or 'the same target'}. Do not try it "
+                f"again the same way: read the exact lines (read_file with start/end) or list the folder first, then "
+                f"try once — or ask the user with ask_user. After {STOP_FAILS} failures in a row the turn ends.]")
+
+
+def explain(e, path=""):
+    """A tool's OSError as a sentence a model can act on (some carry nothing but the path)."""
+    where = path or getattr(e, "filename", None) or (e.args[0] if e.args else "")
+    if isinstance(e, IsADirectoryError):
+        return f"{where} is a folder, not a file — use list_dir to see what is in it"
+    if isinstance(e, NotADirectoryError):
+        return f"{where} is a file, not a folder — use read_file to read it"
+    if isinstance(e, FileNotFoundError):
+        return f"there is no file or folder {where} — list_dir its parent folder to see the real names"
+    return str(e)
+
+
 def same_calls(history, key):
     """True when `key` would be the SAME_CALLS-th identical call in a row (history: the keys so far, oldest first)."""
     return len(history) >= SAME_CALLS - 1 and all(k == key for k in history[-(SAME_CALLS - 1):])

@@ -133,6 +133,10 @@ class TestAddresses(unittest.TestCase):
         self.assertEqual(browse.normalize_url("localhost:8080/app"), "http://localhost:8080/app")
         self.assertTrue(browse.normalize_url("index.html", root).startswith("file://"))
         self.assertEqual(browse.normalize_url("example.com"), "https://example.com")
+        # a project path written as if absolute (the bug report: file:///packages/…/index.html)
+        self.assertEqual(browse.normalize_url("file:///index.html", root),
+                         "file://" + os.path.join(os.path.realpath(root), "index.html"))
+        self.assertEqual(browse.normalize_url("file:///etc/hosts", root), "file:///etc/hosts")   # a real path stays
 
 
 class TestFormatting(unittest.TestCase):

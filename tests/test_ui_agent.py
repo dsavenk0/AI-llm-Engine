@@ -352,7 +352,8 @@ class TestRunLifecycle(Base):
         self.assertIn("not running", events[-1]["message"])
 
     def test_a_model_that_never_stops_calling_tools_is_cut_off(self):
-        ScriptedEngine.script = [[call(i, "list_dir", {"path": "."})] for i in range(10)]
+        # each call differs, so the same-call guard leaves it to the step limit
+        ScriptedEngine.script = [[call(i, "list_dir", {"path": ".", "pattern": f"*{i}"})] for i in range(10)]
         with mock.patch.object(agentloop, "MAX_STEPS", 3):
             ev = self.agent("loop")
         self.assertEqual(ev[-1]["type"], "error")
@@ -701,3 +702,49 @@ class TestPreviewBridge(Base):
         self.assertEqual(ev[-1]["type"], "done")
         self.assertEqual([e["cmd"] for e in ev if e["type"] == "browser_request"], ["open"])
         self.assertIn("did not answer", [m["content"] for m in ScriptedEngine.seen[1]["messages"] if m["role"] == "tool"][-1])
+
+
+class TestStuckAgent(Base):
+    """A small model retrying a failing edit with slightly different snippets used to spend the whole step budget
+    (the bug report: 27 × "the snippet occurs 0 times"). Now it is told after 3 failures and stopped after 5."""
+
+    def test_a_failing_edit_is_flagged_then_the_turn_stops(self):
+        ScriptedEngine.script = [[call(i, "edit_file", {"path": "src/app.py", "old": f"def nope{i}():", "new": "x"})]
+                                 for i in range(1, 7)] + [[text("never reached")]]
+        ev = self.agent("edit it", mode="edit")
+        self.assertEqual(ev[-1]["type"], "error")
+        self.assertIn("5 times in a row", ev[-1]["message"])
+        self.assertEqual(sum(e["type"] == "tool" for e in ev), 5)                    # the 6th try never ran
+        tool = lambda i: [m["content"] for m in ScriptedEngine.seen[i]["messages"] if m["role"] == "tool"][-1]
+        self.assertNotIn("in a row", tool(2))
+        self.assertIn("failure 3 in a row of edit_file on src/app.py", tool(3))
+        self.assertEqual(self.read("src/app.py"), "def run():\n    return 1\n")
+
+    def test_a_whitespace_slip_is_applied_instead_of_looping(self):
+        ScriptedEngine.script = [[call(1, "edit_file", {"path": "src/app.py", "old": "      return 1", "new": "      return 2"})],
+                                 [text("done")]]
+        self.agent("make it 2", mode="edit")
+        self.assertEqual(self.read("src/app.py"), "def run():\n    return 2\n")
+        self.assertIn("whitespace", [m["content"] for m in ScriptedEngine.seen[1]["messages"] if m["role"] == "tool"][-1])
+
+    def test_reading_a_folder_or_a_missing_path_says_what_to_do(self):
+        ScriptedEngine.script = [[call(1, "read_file", {"path": "src"})], [call(2, "read_file", {"path": "src/nope.py"})],
+                                 [text("ok")]]
+        self.agent("read")
+        results = [m["content"] for m in ScriptedEngine.seen[2]["messages"] if m["role"] == "tool"]
+        self.assertEqual(results[0], "error: src is a folder, not a file — use list_dir to see what is in it")
+        self.assertIn("there is no file or folder src/nope.py", results[1])
+
+    def test_a_link_out_of_the_project_says_where_it_points(self):
+        os.symlink("/var/run", os.path.join(self.root, "var"))       # like a firmware root's absolute links
+        ScriptedEngine.script = [[call(1, "list_dir", {"path": "var"})], [text("ok")]]
+        self.agent("list")
+        result = [m["content"] for m in ScriptedEngine.seen[1]["messages"] if m["role"] == "tool"][-1]
+        self.assertIn("var is a link to", result)
+        self.assertIn("not followed", result)
+
+    def test_the_same_call_three_times_stops(self):
+        ScriptedEngine.script = [[call(i, "list_dir", {"path": "."})] for i in range(1, 5)] + [[text("x")]]
+        ev = self.agent("list")
+        self.assertEqual(ev[-1]["type"], "error")
+        self.assertIn("same list_dir call three times", ev[-1]["message"])

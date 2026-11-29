@@ -80,6 +80,11 @@ def normalize_url(url, root=None):
         raise BrowserError("a URL is required")
     if url.isdigit() or (url.startswith(":") and url[1:].isdigit()):
         return f"http://localhost:{url.lstrip(':')}/"
+    if url.startswith("file://") and root:           # file:///packages/x.html meaning the project's packages/x.html
+        path = urllib.parse.unquote(url[len("file://"):])
+        inside = os.path.join(root, path.lstrip("/"))
+        if not os.path.exists(path) and os.path.exists(inside):
+            return "file://" + urllib.parse.quote(os.path.realpath(inside))
     if "://" not in url:
         if root and os.path.exists(os.path.join(root, url)):
             return "file://" + urllib.parse.quote(os.path.realpath(os.path.join(root, url)))
@@ -332,6 +337,9 @@ class Session:
         log = s.tail(15)
         out = head + ("\nOutput:\n" + "\n".join(log) if log else "")
         if note.startswith("exited"):
+            if s.proc.returncode == 127:                    # the shell's "command not found"
+                out += ("\nExit code 127 means a command in it was not found. On macOS Python is `python3` (there is "
+                        "no `python`); check that the tool (npm, node, …) is installed and spelled as here.")
             return "error: " + out
         if s.port:
             out += f"\nOpen it with browser_open(\"{s.url}\")."

@@ -599,8 +599,8 @@ Changes/git, Assistant, Problems, Terminal). Its theme is LLMBar's theme, one se
   *Edit automatically* applies file edits right away and still asks for commands; *Plan* explores the project,
   presents the plan as an approval card, and — once approved, in the same conversation — continues applying its
   edits automatically (commands still ask); rejecting it keeps the conversation in Plan mode to refine the plan.
-  *Auto* also runs commands that pass a safety check (no chaining, no paths outside the project, no destructive
-  git forms) and pauses for anything else. **Effort** is the model's reasoning level (off, then the levels its
+  *Auto* also runs every command (and starts dev servers) without asking — only the dangerous ones (`rm -rf`, `sudo`,
+  `git push`, … the terminal agent's list) still ask, as the terminal's `/auto` does. **Effort** is the model's reasoning level (off, then the levels its
   template offers).
 - **Context:** a ring shows how much of the model's window the conversation fills; **Compact** folds older turns into
   a short note (the same two-stage compaction as the terminal agent). Chats are renamed and deleted from the ⋯ menu.

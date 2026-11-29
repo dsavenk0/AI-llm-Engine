@@ -109,7 +109,7 @@ class TestWritingAndRunning(unittest.TestCase):
 
     def test_edit_needs_a_unique_snippet(self):
         a = make_agent({"f.py": "x = 1\ny = 1\nz = 2\n"})
-        self.assertIn("occurs 0 times", quiet(a.t_edit_file, "f.py", "nope", "q"))
+        self.assertIn("not in f.py", quiet(a.t_edit_file, "f.py", "nope", "q"))
         self.assertIn("occurs 2 times", quiet(a.t_edit_file, "f.py", "= 1", "= 9"))
         self.assertEqual(quiet(a.t_edit_file, "f.py", "z = 2", "z = 3"), "edited f.py")
         with open(os.path.join(a.root, "f.py")) as f:
@@ -296,6 +296,16 @@ class TestModelLoop(unittest.TestCase):
         self.assertEqual(Scripted.requests[1]["messages"][-1]["role"], "tool")
         self.assertTrue(Scripted.requests[0]["tools"])                      # tools are sent every time
         self.assertTrue(Scripted.requests[0]["chat_template_kwargs"]["enable_thinking"])
+
+    def test_an_edit_failing_again_and_again_is_flagged_then_stopped(self):
+        a = make_agent({"app.py": "x = 1\n"}, port=self.port)
+        Scripted.script = [[call(i, "edit_file", {"path": "app.py", "old": f"y = {i}", "new": "z"})] for i in range(1, 8)]
+        quiet(a.turn, "edit")
+        results = [m["content"] for m in a.messages if m["role"] == "tool"]
+        self.assertEqual(len(results), 5)                              # stopped at the 5th failure, not the step limit
+        self.assertNotIn("in a row", results[1])
+        self.assertIn("failure 3 in a row of edit_file on app.py", results[2])
+        self.assertEqual(len(Scripted.requests), 5)
 
     def test_malformed_tool_arguments_do_not_crash_the_turn(self):
         a = make_agent(port=self.port)

@@ -58,6 +58,9 @@ DANGEROUS_PATTERNS = [
     (r">\s*/dev/(disk|r?disk)", "writes directly to a disk device"),
     (r"\bnpm\s+publish\b|\bpip\s+upload\b|\btwine\s+upload\b", "publishes a package"),
     (r"\bcurl\b[^|&;]*\|\s*(sh|bash|zsh)\b", "pipes a download straight into a shell"),
+    # text piped into a program that runs it: what Auto mode used to stop by refusing every pipe
+    (r"\|\s*(?:sudo\s+)?(?:env\s+)?(?:sh|bash|zsh|dash|ksh|fish|python[0-9.]*|perl|ruby|node|osascript)\b",
+     "pipes text into a program that runs it"),
 ]
 
 
@@ -827,18 +830,19 @@ class Agent:
 
     def t_edit_file(self, path, old, new):
         full = self.path(path)
-        with open(full, errors="replace") as f:
+        with open(full, errors="replace", newline="") as f:
             text = f.read()
-        n = text.count(old)
-        if n != 1:
-            return f"error: the snippet occurs {n} times in {path}; give a unique exact snippet"
-        updated = text.replace(old, new, 1)
+        from harness import edits
+        try:
+            updated, how = edits.apply(text, old, new, path)
+        except edits.EditError as e:
+            return f"error: {e}"
         self.show_diff(path, text, updated)
         if not self.confirm(T("Apply this edit to {path}?").format(path=path), kind="edit", label=T("file edits")):
             return "user declined the edit"
-        with open(full, "w") as f:
+        with open(full, "w", newline="") as f:
             f.write(updated)
-        return f"edited {path}"
+        return f"edited {path}" + (f" (the snippet matched when {how} was ignored)" if how else "")
 
     def t_run(self, command):
         self.say(CY("$ " + command))
@@ -873,7 +877,9 @@ class Agent:
             out = fn(**args)
         except TypeError as e:
             out = f"error: bad arguments: {e}"
-        except (OSError, ValueError, RuntimeError, re.error) as e:
+        except OSError as e:                             # some carry nothing but the path: say what it means
+            out = f"error: {guard.explain(e, args.get('path', ''))}"
+        except (ValueError, RuntimeError, re.error) as e:
             out = f"error: {e}"
         if page_tool and fn is not None:
             self.say(DIM("  " + page_brief(out)))
@@ -1035,6 +1041,7 @@ class Agent:
 
     def _turn(self):
         recent = []                                     # the last tool calls, to notice one repeated in a loop
+        fails = guard.Failures()                        # one tool failing on one target, attempt after attempt
         steps = 0
         while True:
             for _ in range(self.max_steps):
@@ -1071,8 +1078,16 @@ class Agent:
                         self.stop_reason = "interrupted"
                         self.say(Y("\n[" + T("interrupted") + "]"))
                         return
+                    streak = fails.record(name, args, result.startswith("error:"))
+                    if streak >= guard.WARN_FAILS:
+                        result += guard.Failures.note(name, fails.key[1], streak)
                     self.messages.append({"role": "tool", "tool_call_id": c["id"], "content": result})
                     self.persist()
+                    if streak >= guard.STOP_FAILS:
+                        self._cancel_calls(calls[i + 1:], "not run: the turn was stopped")
+                        self.say(Y(T("{name} failed {n} times in a row — stopped instead of retrying. Say how to go "
+                                     "on.").format(name=name, n=streak)))
+                        return
                 self.show_shots()
             self.say(Y(T("{n} steps so far.").format(n=steps)))
             try:

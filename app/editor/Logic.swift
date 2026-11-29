@@ -784,9 +784,9 @@ enum AgentMode: String, CaseIterable, Codable, Identifiable {
     var detail: String {
         switch self {
         case .manual: return "Asks for approval before every edit and command."
-        case .edit: return "Applies file edits right away; commands still ask."
+        case .edit: return "Applies file edits right away; every command still asks."
         case .plan: return "Explores the project and presents a plan; asks once before acting on it, then edits automatically."
-        case .auto: return "Runs edits and commands that pass a safety check; pauses for anything risky."
+        case .auto: return "Edits and runs commands without asking; only dangerous commands (rm -rf, sudo, git push…) ask."
         }
     }
     var symbol: String {

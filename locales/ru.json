@@ -111,6 +111,7 @@
   "Start this server in the background?": "Запустить этот сервер в фоне?",
   "elements": "элементов",
   "{n} errors from the page": "ошибок от страницы: {n}",
+  "{name} failed {n} times in a row — stopped instead of retrying. Say how to go on.": "{name} не удался {n} раз подряд — остановлено вместо новых попыток. Скажите, как продолжить.",
   "Run this command?": "Выполнить команду?",
   "⚠ This {why} — run it anyway?": "⚠ Эта команда {why} — всё равно выполнить?",
   "— {inp} in ({cached} cached) / {out} out · {s:.1f} s": "— {inp} вх ({cached} из кэша) / {out} вых · {s:.1f} с",

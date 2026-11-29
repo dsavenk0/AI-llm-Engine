@@ -93,6 +93,10 @@ class Project:
     def resolve(self, rel, must_exist=True):
         full = os.path.realpath(os.path.join(self.root, rel or "."))
         if full != self.root and not full.startswith(self.root + os.sep):
+            inside = os.path.normpath(os.path.join(self.root, rel or "."))
+            if inside == self.root or inside.startswith(self.root + os.sep):       # a link inside points out
+                raise PermissionError(f"{rel} is a link to {full}, outside the project (in a firmware root that is "
+                                      f"normal: it points into the device's own file system) — it is not followed")
             raise PermissionError("path is outside the project")
         parts = os.path.relpath(full, self.root).split(os.sep)
         if ".git" in parts:

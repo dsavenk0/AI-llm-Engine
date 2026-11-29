@@ -12,7 +12,7 @@ import threading
 import urllib.error
 import urllib.request
 
-MAX_STEPS = 14
+MAX_STEPS = 25              # a guard (harness/guard.py) ends a turn stuck on one failing call long before this
 MAX_STEPS_BROWSER = 30      # checking a page in the browser takes many small steps (open, click, look, fix…)
 MAX_TOOL_OUTPUT = 12000
 WAIT_SECONDS = 900          # how long a question/approval may stay unanswered
@@ -294,6 +294,8 @@ class Tools:
         # a dangerous command keeps the red "run" card; an ordinary dev server gets its own, calmer one
         if danger:
             return self._approve(self._call, "run", command=command, dangerous=danger)
+        if self.mode == "auto":                     # Auto: like any command that is not dangerous
+            return True
         return self._approve(self._call, "serve", command=command)
 
     def _approve_url(self, url):
@@ -468,16 +470,17 @@ class Tools:
                 text = f.read()
         except UnicodeDecodeError:
             return f"error: {path} is not UTF-8 text; it is not edited (saving would damage it)"
-        if not old:
-            return "error: `old` is empty; give the exact snippet to replace"
-        n = text.count(old)
-        if n != 1:
-            return f"error: the snippet occurs {n} times in {path}; give a unique exact snippet"
-        updated = text.replace(old, new, 1)
-        if not self._approve(_call_id, "edit", path=self.P.rel(full), old=old, new=new):
+        from harness import edits
+        try:
+            updated, how = edits.apply(text, old, new, path)
+        except edits.EditError as e:
+            return f"error: {e}"
+        # the card shows the snippet; a forgiven match shows the file's real before/after (the diff view trims it)
+        shown_old, shown_new = (text, updated) if how else (old, new)
+        if not self._approve(_call_id, "edit", path=self.P.rel(full), old=shown_old, new=shown_new):
             return "the user rejected this edit"
         self.P.write(path, updated)
-        return f"edited {path}"
+        return f"edited {path}" + (f" (the snippet matched when {how} was ignored)" if how else "")
 
     def write_file(self, path, content, _call_id="", **_):
         full = self.P.resolve(path, must_exist=False)
@@ -497,14 +500,17 @@ class Tools:
             danger = dangerous_reason(command)
         except Exception:
             pass
-        routine = self.mode == "auto" and danger is None and safe_command(command)
+        # Auto runs every command but the dangerous ones (the terminal's /auto does the same); it used to ask about
+        # anything with a pipe or a path, and stopped "before the command" as often as it ran one
+        routine = self.mode == "auto" and danger is None
         if not routine and not self._approve(_call_id, "run", command=command, dangerous=danger):
             return "the user declined to run the command"
         from harness import shell
         p = shell.run(command, cwd=self.P.root, timeout=120)
         out = (p.stdout + p.stderr).strip()
         if p.timed_out:
-            return f"error: timed out after 120 s (the command was stopped)\n{out}"
+            return (f"error: timed out after 120 s (the command was stopped). If it is a server or a watcher that runs "
+                    f"until stopped, start it with server_start instead.\n{out}")
         if getattr(p, "truncated", False):
             return f"error: the command printed too much and was stopped; the start of its output:\n{out[:4000]}"
         return f"exit code {p.returncode}\n{out}"
@@ -596,7 +602,10 @@ class Tools:
             out = fn(_call_id=call_id, **args)
         except TypeError as e:
             return f"error: bad arguments: {e}"
-        except (OSError, ValueError, PermissionError, re.error) as e:
+        except OSError as e:                         # some carry nothing but the path: say what it means
+            from harness import guard
+            return f"error: {guard.explain(e, args.get('path', ''))}"
+        except (ValueError, re.error) as e:
             return f"error: {e}"
         return out if len(out) <= MAX_TOOL_OUTPUT else out[:MAX_TOOL_OUTPUT] + f"\n… [truncated, {len(out)} chars]"
 
@@ -842,6 +851,8 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
     previous = _previous_answer(messages)
     check_echo, retries = bool(previous), 0            # only the first reply to a new message can be an echo
     plan_asked = False        # Plan mode asks for approval exactly once per run, right after the plan itself
+    from harness import guard as loopguard   # (`guard` below: the echo check)
+    recent, fails = [], loopguard.Failures()   # the same call again and again; the same tool failing on one target
     limit, step = MAX_STEPS, -1
     while step + 1 < limit:
         step += 1
@@ -920,7 +931,30 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
                 args = {}
             emit({"type": "tool", "id": c["id"], "name": name, "category": CATEGORY.get(name, "other"),
                   "args": {k: _short(str(v)) for k, v in args.items() if k not in ("content", "old", "new")}})
+            key = loopguard.call_key(name, args)
+            if loopguard.same_calls(recent, key):
+                for rest in msg["tool_calls"][msg["tool_calls"].index(c):]:
+                    convo.append({"role": "tool", "tool_call_id": rest["id"],
+                                  "content": "error: the same call came three times in a row; stopped"})
+                emit({"type": "error", "message": f"The assistant made the same {name} call three times in a row, so "
+                                                  f"it was stopped. Say how to go on."})
+                return False
+            recent.append(key)
             result = tools.call(name, args, c["id"])
+            failed = result.startswith("error:")
+            streak = fails.record(name, args, failed)
+            if streak >= loopguard.STOP_FAILS:
+                emit({"type": "tool_result", "id": c["id"], "name": name, "ok": False,
+                      "summary": _short(result.split("\n", 1)[0], 160)})
+                convo.append({"role": "tool", "tool_call_id": c["id"], "content": result})
+                for rest in msg["tool_calls"][msg["tool_calls"].index(c) + 1:]:
+                    convo.append({"role": "tool", "tool_call_id": rest["id"], "content": "not run: the turn was stopped"})
+                emit({"type": "error", "message": f"{name} failed {streak} times in a row on "
+                                                  f"{fails.key[1] or 'the same target'}, so the assistant was stopped "
+                                                  f"instead of retrying. The last error: {_short(result, 300)}"})
+                return False
+            if streak >= loopguard.WARN_FAILS:
+                result += loopguard.Failures.note(name, fails.key[1], streak)
             emit({"type": "tool_result", "id": c["id"], "name": name, "ok": not result.startswith("error:"),
                   "summary": _short(result.split("\n", 1)[0], 160)})
             convo.append({"role": "tool", "tool_call_id": c["id"], "content": result})
@@ -931,5 +965,5 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
         if tools.shots:
             _show_shots(convo, tools.shots)
             tools.shots = []
-    emit({"type": "error", "message": f"stopped after {limit} steps"})
+    emit({"type": "error", "message": f"stopped after {limit} steps — send “continue” to let it go on"})
     return False

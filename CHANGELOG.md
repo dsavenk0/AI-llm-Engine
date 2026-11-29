@@ -20,6 +20,9 @@ All notable changes to AI-llm-Engine. Dates are 2026. Russian version: [CHANGELO
   or the chat. The Preview tab also keeps its page when you switch tabs.
 
 ### Changed
+- **Auto mode in the code editor runs commands without asking** — every command except the dangerous ones
+  (`rm -rf`, `sudo`, `git push`, piping text into a shell…), and it starts dev servers too. It used to ask about any
+  command with a pipe or a path, so it differed little from *Edit automatically*. A turn may take 25 steps (was 14).
 - **The terminal chat asks less.** Commands that only read — `ls`, `cat`, `grep`, `find`, `git status`, `git diff`,
   `git log` and the like, also piped into each other — run without asking. When it does ask, answer `a` to say yes
   to that kind until the chat ends: file edits, or one program's commands such as `npm test` or `git add`.
@@ -29,6 +32,12 @@ All notable changes to AI-llm-Engine. Dates are 2026. Russian version: [CHANGELO
   (`./llm rm prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit`), not only its folder name or list number.
 
 ### Fixed
+- **The assistant no longer loops on an edit it cannot place.** A snippet whose indentation, tabs, trailing spaces,
+  line endings or copied line numbers differ from the file is still applied when it matches one place; when it does
+  not match, the error shows the file's real lines nearby. The same tool failing on the same file is flagged after
+  3 tries and the turn stops after 5, in the code editor and the terminal chat.
+- Reading errors say what happened — a folder instead of a file, a path that does not exist, a link that points out
+  of the project (common in a firmware's root file system) — instead of showing only the path.
 - **Images on MLX models stored in a single file.** A model without a `model.safetensors.index.json` (one
   `model.safetensors`) had its vision tower overlooked, so it answered as text-only; it now reads images.
 
