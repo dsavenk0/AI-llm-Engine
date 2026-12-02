@@ -530,36 +530,17 @@ final class ChatStore: ObservableObject {
 
     // MARK: context
 
-    /// The model sees the conversation plus compact summaries of prior tool calls so "continue" turns remember
-    /// which files were already read, searched, or edited (instead of losing paths when assistant text is empty).
+    /// Plain user/assistant transcript sent to the backend. Structured tool calls and findings are persisted
+    /// separately in SSD working context (`.llm/context/`), so assistant messages stay clean and never teach
+    /// local models to imitate `[Tools used: ...]` as plain text.
     private func plainHistory() -> [[String: String]] {
-        var out: [[String: String]] = []
-        var pendingSteps: [String] = []
-        for item in items {
+        items.compactMap { item in
             switch item.kind {
-            case .activity:
-                if !item.steps.isEmpty { pendingSteps.append(contentsOf: item.steps) }
-            case .user:
-                if !pendingSteps.isEmpty {
-                    let tail = pendingSteps.suffix(18).joined(separator: "; ")
-                    out.append(["role": "assistant", "content": "[Tool actions already performed: \(tail)]"])
-                    pendingSteps.removeAll()
-                }
-                out.append(["role": "user", "content": item.text])
-            case .assistant:
-                guard !item.text.isEmpty else { continue }
-                var body = item.text
-                if !pendingSteps.isEmpty {
-                    let tail = pendingSteps.suffix(8).joined(separator: "; ")
-                    body = "[Tools used: \(tail)]\n" + body
-                    pendingSteps.removeAll()
-                }
-                out.append(["role": "assistant", "content": body])
-            default:
-                break
+            case .user: return ["role": "user", "content": item.text]
+            case .assistant where !item.text.isEmpty: return ["role": "assistant", "content": item.text]
+            default: return nil
             }
         }
-        return out
     }
 
     /// What the next request will carry, roughly (see ContextMeter).
@@ -1117,7 +1098,7 @@ final class ChatStore: ObservableObject {
                 if tokens > 0 { liveTokens = tokens }
                 if final, tps > 0, let i = s.items.lastIndex(where: { $0.kind == .assistant }) {
                     s.items[i].tps = tps
-                    if tokens > 0 { s.items[i].tokenCount = tokens }
+                    if tokens > 0 { s.items[i].tokenCount = (s.items[i].tokenCount ?? 0) + tokens }
                 }
             case .webProgress(_, let stage, let detail, let read, let found, let state):
                 activeTool = stage == "done" ? nil : "web"

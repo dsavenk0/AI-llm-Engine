@@ -27,9 +27,9 @@ All notable changes to AI-llm-Engine. Dates are 2026. Russian version: [CHANGELO
 - **Plan Mode `.llm/plan.md` memory & clarifying dialog:** Plan Mode analyzes the project first, clarifies details
   via a modal dialog when needed, saves approved plans to `.llm/plan.md` (and reloads them on future turns), and asks
   explicit approval before executing.
-- **Direct Effort switcher in the composer, Chat-mode Files/Changes panel toggle, and clickable context compaction:**
-  when the loaded MLX or GGUF model supports reasoning/effort, a 1-click *Effort* pill appears directly on the
-  composer toolbar (and labeled capsules inside the modes popover) while unsupported models clamp effort off; Chat mode
+- **Effort switcher in the modes popover, Chat-mode Files/Changes panel toggle, and clickable context compaction:**
+  when the loaded MLX or GGUF model supports reasoning/effort, labeled *Effort* capsules appear inside the modes
+  popover (and `/effort` cycles them) while unsupported models hide and clamp effort off; Chat mode
   lets you hide/show the right sidebar and switch between `Files` and `Changes` without opening an inline code preview;
   and clicking the context-usage ring now reliably compacts even short 1–2 turn chats and clears saved SSD state.
 - **Persistent SSD working context across turns & model switches (`.llm/context/`):** saves repaired tool history,

@@ -221,10 +221,9 @@ def system_prompt(project_name, extra="", web=False, mode="manual", browser=Fals
     return base + (PLAN_NOTE if mode == "plan" else "") + (WEB_NOTE if web else "") + (BROWSER_NOTE if browser else "") + extra
 
 
-BROWSER_NOTE = (" To check a web interface you built or changed, run it and look like a user: server_start the dev "
-                "server (or browser_open a project HTML file), browser_open the page, act on it with browser_act "
-                "(click, type, press, scroll) and browser_screenshot it to see the layout. Report what works and what "
-                "does not, with the errors the page reported. Stop the servers you started when you are done.")
+BROWSER_NOTE = (" Only when the user asks to preview/test a web page (or after finishing code edits on a local web app), "
+                "you may use server_start, browser_open, browser_act and browser_screenshot to verify it; do not start "
+                "servers or browser checks before making the requested code edits, and stop any server you started when done.")
 
 
 LITE_PROMPT = ("You are a helpful assistant inside a code editor. Answer in the language of the user's message, "
@@ -903,6 +902,8 @@ def _stream_chat(engine_port, messages, think, run, tools=None, effort=None):
     last_speed_emit = 0.0
     exact_tps = None
     exact_tokens = None
+    stream_tail = ""
+    from harness import guard as _stream_guard
     try:
         for raw in r:
             if run.cancelled:
@@ -931,8 +932,13 @@ def _stream_chat(engine_port, messages, think, run, tools=None, effort=None):
                     chunk_chars += len(d["reasoning_content"])
                     yield "reasoning", d["reasoning_content"]
                 if d.get("content"):
-                    chunk_chars += len(d["content"])
-                    yield "content", d["content"]
+                    c_txt = d["content"]
+                    chunk_chars += len(c_txt)
+                    stream_tail = (stream_tail + c_txt)[-4500:]
+                    yield "content", c_txt
+                    if len(stream_tail) >= 640 and _stream_guard.looping(stream_tail):
+                        yield "note", "The model was repeating itself, so the answer was stopped."
+                        return
                 if chunk_chars:
                     now = time.monotonic()
                     if t_first_tok is None:
@@ -1103,12 +1109,25 @@ def _looks_like_finished_or_question(text):
     return bool(_DONE_OR_ASK_RE.search(t[-300:])) and not _ACTION_INTENT_RE.search(t[-400:])
 
 
+_LEAKED_TOOL_CALL_RE = re.compile(
+    r"(?:\[Tools used:|<tool_call\|>|<\|call>|\b(?:read_file|edit_file|write_file|search|list_dir|run|ask_user|"
+    r"server_start|server_stop|server_logs|browser_open|browser_act|browser_screenshot)\s*\{)",
+    re.IGNORECASE,
+)
+
+
+def _has_leaked_tool_call(text):
+    return bool(_LEAKED_TOOL_CALL_RE.search(str(text or "")))
+
+
 def _looks_like_unexecuted_action(text):
     """True when the model narrated that it is about to read/edit/run something and hit EOS without
     emitting a tool_call (e.g. 'Перечитаю скрипт:' or 'Я продолжаю чтение index.html, ища тело функции...')."""
     t = (text or "").strip()
     if not t:
         return False
+    if _has_leaked_tool_call(t):
+        return True
     # Never nudge an unclosed code fence; for balanced fences check trailing text and fallback to intro before fence.
     if "```" in t:
         parts = t.split("```")
@@ -1427,14 +1446,24 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
                         and (just_approved_plan or _looks_like_unexecuted_action(msg["content"]) or mid_task_pause)):
                     nudges += 1
                     just_approved_plan = False
-                    convo.append(msg)
-                    if "```" in msg["content"] and edits_made == 0:
-                        nudge_text = ("Do not paste code blocks in chat or invent file contents. Use search/read_file to "
-                                      "inspect the real code, then apply the change directly with edit_file or write_file right now.")
+                    if msg["content"].strip():
+                        emit({"type": "delta", "text": "\n\n"})
+                    if _has_leaked_tool_call(msg["content"]):
+                        # Do not keep corrupted plain-text tool syntax in convo — it poisons subsequent turns.
+                        if nudges > 3:
+                            convo.append(msg)
+                            return True
+                        convo.append({"role": "user",
+                                      "content": "You wrote tool calls as plain text (like name{...} or [Tools used: ...]) instead of calling the structured tool API. Do NOT output plain-text tool calls — invoke ONE real tool now."})
                     else:
-                        nudge_text = ("Do not narrate next steps or invent code/tool output. Call the next real tool "
-                                      "(search, read_file, edit_file, write_file, or run) right now to continue automatically.")
-                    convo.append({"role": "user", "content": nudge_text})
+                        convo.append(msg)
+                        if "```" in msg["content"] and edits_made == 0:
+                            nudge_text = ("Do not paste code blocks in chat or invent file contents. Use search/read_file to "
+                                          "inspect the real code, then apply the change directly with edit_file or write_file right now.")
+                        else:
+                            nudge_text = ("Do not narrate next steps or invent code/tool output. Call the next real tool "
+                                          "(search, read_file, edit_file, write_file, or run) right now to continue automatically.")
+                        convo.append({"role": "user", "content": nudge_text})
                     continue
                 convo.append(msg)
                 return True

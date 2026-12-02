@@ -384,7 +384,6 @@ struct Composer: View {
                         .background(Palette.field, in: Capsule()).overlay(Capsule().stroke(Palette.hairline))
                 }
                 contextButton
-                effortButton
                 modeButton
                 if store.busy {
                     if canSend {
@@ -476,28 +475,37 @@ struct Composer: View {
 
     @State private var showModes = false
 
-    /// A ring for how full the context window is; a click compacts the conversation.
+    /// A ring + percentage pill for how full the context window is; a click compacts the conversation.
     @ViewBuilder private var contextButton: some View {
         let used = store.contextTokens
         if let f = ContextMeter.fraction(used: used, limit: ws.engine?.context) {
+            let pct = Int((f * 100).rounded())
             let color: Color = { switch ContextMeter.level(f) {
                 case .ok: return Palette.accent
                 case .warn: return Palette.yellow
                 case .full: return Palette.magenta } }()
             Button { store.compact() } label: {
-                ZStack {
-                    Circle().stroke(Color.primary.opacity(0.18), lineWidth: 2.5).frame(width: 17, height: 17)
-                    Circle().trim(from: 0, to: max(0.02, f)).stroke(color, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                        .frame(width: 17, height: 17)
-                    if store.compacting { ProgressView().controlSize(.mini).scaleEffect(0.6) }
+                HStack(spacing: 5) {
+                    ZStack {
+                        Circle().stroke(Color.primary.opacity(0.18), lineWidth: 2.2).frame(width: 15, height: 15)
+                        Circle().trim(from: 0, to: max(0.02, f)).stroke(color, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                            .frame(width: 15, height: 15)
+                        if store.compacting { ProgressView().controlSize(.mini).scaleEffect(0.55) }
+                    }
+                    Text("\(pct)%")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundColor(ContextMeter.level(f) == .ok ? .secondary : color)
+                        .monospacedDigit()
                 }
-                .frame(width: 24, height: 24)
-                .contentShape(Circle())
+                .padding(.horizontal, 7).padding(.vertical, 4)
+                .background(Palette.field, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Palette.hairline))
+                .contentShape(RoundedRectangle(cornerRadius: 8))
             }
             .buttonStyle(.plain).disabled(store.busy || store.compacting)
             .help("Context ≈ \(ContextMeter.short(used)) of \(ContextMeter.short(ws.engine?.context ?? 0)) tokens "
-                  + "(\(Int((f * 100).rounded())) %). Click to compact the earlier conversation into a short note.")
+                  + "(\(pct) %). Click to compact the earlier conversation into a short note.")
         }
     }
 
@@ -516,34 +524,6 @@ struct Composer: View {
         case "high": return L("High", "Выс")
         case "xhigh": return "Max"
         default: return pos.prefix(1).uppercased() + pos.dropFirst()
-        }
-    }
-
-    @ViewBuilder
-    private var effortButton: some View {
-        let pos = effortPositions
-        if !pos.isEmpty {
-            let current = EffortScale.position(think: store.think, effort: store.effort, among: pos)
-            let active = current != "off"
-            Button {
-                let idx = pos.firstIndex(of: current) ?? 0
-                let next = pos[(idx + 1) % pos.count]
-                let s = EffortScale.setting(for: next)
-                store.think = s.think
-                store.effort = s.effort
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "brain").font(.system(size: 11))
-                    Text(shortEffortLabel(current)).font(.caption.weight(.medium))
-                }
-                .foregroundColor(active ? Palette.accent : .secondary)
-                .padding(.horizontal, 8).padding(.vertical, 4)
-                .background(active ? Palette.accent.opacity(0.14) : Palette.field, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(active ? Palette.accent.opacity(0.4) : Palette.hairline))
-                .contentShape(RoundedRectangle(cornerRadius: 8))
-            }
-            .buttonStyle(.plain)
-            .help(L("Reasoning effort (click to cycle)", "Уровень размышлений / Effort (нажмите для переключения)"))
         }
     }
 

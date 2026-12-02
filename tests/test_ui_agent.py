@@ -1072,6 +1072,10 @@ class TestStuckAgent(Base):
         self.assertTrue(agentloop._looks_like_unexecuted_action(
             "Я продолжу чтение index.html.\n```js\nfunction f() {}\n```"
         ))
+        self.assertTrue(agentloop._has_leaked_tool_call(
+            '[Tools used: server_stop{id: null}]\nrun{command: "npm run dev"}browser_screenshot{full_page: true}'
+        ))
+        self.assertTrue(agentloop._has_leaked_tool_call('browser_act{action: "scroll"}<tool_call|>'))
 
     def test_context_clear_endpoint_deletes_ssd_context_file(self):
         ScriptedEngine.script = [[text("Done.")]]
