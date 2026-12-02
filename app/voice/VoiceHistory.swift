@@ -16,6 +16,9 @@ struct VoiceChat: Codable, Identifiable, Equatable {
     var custom = false              // the person named it: the first message no longer renames it
     var updated = Date()
     var turns: [StoredTurn] = []
+    var sessionID: String?          // shared CLI/Editor session id when imported from LLMBar/sessions
+
+    var sharedID: String { sessionID ?? id.uuidString }
 }
 
 struct VoiceHistory: Codable, Equatable {
@@ -70,6 +73,161 @@ struct VoiceHistory: Codable, Equatable {
     func save(to url: URL) {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(self) { try? data.write(to: url, options: .atomic) }
+    }
+
+    // MARK: shared sessions (LLMBar/sessions/*.jsonl — shared with CLI and Editor)
+
+    static var defaultSessionsDir: URL {
+        if let env = ProcessInfo.processInfo.environment["LLM_SESSIONS_DIR"], !env.isEmpty {
+            return URL(fileURLWithPath: env, isDirectory: true)
+        }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("LLMBar/sessions", isDirectory: true)
+    }
+
+    private static func uuidForSharedID(_ sid: String) -> UUID {
+        if let u = UUID(uuidString: sid) { return u }
+        var bytes = [UInt8](repeating: 0, count: 16)
+        for (i, b) in Array(sid.utf8).enumerated() { bytes[i % 16] ^= b &+ UInt8(i & 0xFF) }
+        bytes[6] = (bytes[6] & 0x0F) | 0x40
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                           bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
+    }
+
+    private static func appendJSONL(_ objs: [[String: Any]], to url: URL) {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var out = ""
+        for o in objs {
+            if let d = try? JSONSerialization.data(withJSONObject: o),
+               let s = String(data: d, encoding: .utf8) { out += s + "\n" }
+        }
+        guard !out.isEmpty, let data = out.data(using: .utf8) else { return }
+        if FileManager.default.fileExists(atPath: url.path),
+           let fh = try? FileHandle(forWritingTo: url) {
+            defer { try? fh.close() }
+            _ = try? fh.seekToEnd()
+            try? fh.write(contentsOf: data)
+        } else {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    private static func parseShared(_ url: URL) -> (id: String, title: String, updated: Date, turns: [StoredTurn])? {
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        var header: [String: Any]?
+        var msgs: [[String: Any]] = []
+        for line in raw.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard let data = line.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
+            if header == nil {
+                guard obj["chat"] is String else { return nil }
+                header = obj
+            } else if let m = obj["m"] as? [String: Any] {
+                msgs.append(m)
+            } else if let r = obj["reset"] as? [[String: Any]] {
+                msgs = r
+            } else if let t = obj["title"] as? String {
+                header?["title"] = t
+            }
+        }
+        guard let h = header, let cid = h["chat"] as? String else { return nil }
+        let title = (h["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "New chat"
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date) ?? Date()
+        var turns: [StoredTurn] = []
+        for m in msgs {
+            guard let role = m["role"] as? String, role == "user" || role == "assistant" else { continue }
+            let text: String
+            if let s = m["content"] as? String { text = s }
+            else if let parts = m["content"] as? [[String: Any]] {
+                text = parts.compactMap { ($0["type"] as? String) == "text" ? ($0["text"] as? String) : nil }.joined(separator: " ")
+            } else { continue }
+            if !text.isEmpty { turns.append(StoredTurn(role: role, text: text)) }
+        }
+        return (cid, title, mtime, turns)
+    }
+
+    /// Mirrors one VoiceChat to `LLMBar/sessions/<sharedID>.jsonl` so CLI and Editor see it.
+    static func mirror(_ chat: VoiceChat, to dir: URL = defaultSessionsDir, preserveMtime: Bool = false) {
+        let msgs: [[String: Any]] = chat.turns.compactMap { t in
+            guard (t.role == "user" || t.role == "assistant"), !t.text.isEmpty else { return nil }
+            return ["role": t.role, "content": t.text]
+        }
+        guard !msgs.isEmpty else { return }
+        let url = dir.appendingPathComponent("\(chat.sharedID).jsonl")
+        if let existing = parseShared(url) {
+            var lines: [[String: Any]] = []
+            if !chat.title.isEmpty, chat.title != "New chat", existing.title != chat.title {
+                lines.append(["title": chat.title])
+            }
+            let samePrefix = msgs.count >= existing.turns.count && zip(existing.turns, msgs).allSatisfy { e, m in
+                e.role == (m["role"] as? String) && e.text == (m["content"] as? String)
+            }
+            if samePrefix {
+                for m in msgs.dropFirst(existing.turns.count) { lines.append(["m": m]) }
+            } else {
+                lines.append(["reset": msgs])
+            }
+            if !lines.isEmpty { appendJSONL(lines, to: url) }
+        } else {
+            var lines: [[String: Any]] = [[
+                "chat": chat.sharedID,
+                "created": chat.updated.timeIntervalSince1970,
+                "project": NSNull(),
+                "title": chat.title
+            ]]
+            for m in msgs { lines.append(["m": m]) }
+            appendJSONL(lines, to: url)
+            if preserveMtime {
+                try? FileManager.default.setAttributes([.modificationDate: chat.updated], ofItemAtPath: url.path)
+            }
+        }
+    }
+
+    static func removeShared(_ chat: VoiceChat, from dir: URL = defaultSessionsDir) {
+        try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(chat.sharedID).jsonl"))
+    }
+
+    /// Pulls chats from `LLMBar/sessions/*.jsonl` into VoiceHistory (and optionally mirrors existing voice chats out).
+    @discardableResult
+    mutating func syncShared(dir: URL = defaultSessionsDir, mirrorMissing: Bool = false) -> Bool {
+        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil))?
+            .filter { $0.pathExtension == "jsonl" } ?? []
+        var changed = false
+        var known = Set<String>()
+        for url in files {
+            guard let rec = Self.parseShared(url), !rec.turns.isEmpty else { continue }
+            known.insert(rec.id)
+            if let i = chats.firstIndex(where: { $0.sharedID == rec.id }) {
+                let cur = chats[i].turns.filter { ($0.role == "user" || $0.role == "assistant") && !$0.text.isEmpty }
+                if rec.turns.count > cur.count {
+                    let samePrefix = zip(cur, rec.turns).allSatisfy { $0.role == $1.role && $0.text == $1.text }
+                    if samePrefix {
+                        chats[i].turns.append(contentsOf: rec.turns.dropFirst(cur.count))
+                        chats[i].updated = max(chats[i].updated, rec.updated)
+                        changed = true
+                    }
+                }
+                if rec.updated > chats[i].updated.addingTimeInterval(0.5), rec.title != chats[i].title {
+                    chats[i].title = rec.title
+                    chats[i].updated = rec.updated
+                    changed = true
+                }
+            } else {
+                chats.append(VoiceChat(id: Self.uuidForSharedID(rec.id), title: rec.title, custom: false,
+                                       updated: rec.updated, turns: rec.turns, sessionID: rec.id))
+                changed = true
+            }
+        }
+        if mirrorMissing {
+            for c in chats where !known.contains(c.sharedID) && !c.turns.isEmpty {
+                Self.mirror(c, to: dir, preserveMtime: true)
+            }
+        }
+        if chats.count > VoiceHistory.keep {
+            chats = Array(chats.sorted { $0.updated > $1.updated }.prefix(VoiceHistory.keep))
+        }
+        return changed
     }
 }
 

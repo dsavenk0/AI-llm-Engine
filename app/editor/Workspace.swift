@@ -119,7 +119,16 @@ final class Workspace: ObservableObject {
     @Published var projectName = ""
     @Published var starting = true
     @Published var fatal: String?
-    @Published var engine: EngineInfo?
+    @Published var engine: EngineInfo? {
+        didSet {
+            if let m = engine?.model, !m.isEmpty {
+                if let prev = lastObservedModel, prev != m { onModelChange?(m) }
+                lastObservedModel = m
+            }
+        }
+    }
+    private var lastObservedModel: String?
+    var onModelChange: ((String) -> Void)?
     @Published var mode: LayoutMode = .chat
     @Published var chatDestination: ChatDestination = .chats
     @Published var tree: [String: [TreeEntry]] = [:]
@@ -153,6 +162,7 @@ final class Workspace: ObservableObject {
     @Published var toastBad = false
     @Published var cursor = (line: 1, col: 1)
     @Published var pendingApply: (code: String, hint: String?)?
+    var pendingOpen: String?                          // a file to open once the project it is in has loaded
     @Published var allFiles: [String] = []
     @Published var problemSummary = (errors: 0, warnings: 0)
     @Published var draft = ""                 // the assistant's composer text (shared so other modules can fill it)
@@ -290,6 +300,7 @@ final class Workspace: ObservableObject {
                 starting = false
                 startPolling()
                 Task { await loadAllFiles() }
+                if let f = pendingOpen { pendingOpen = nil; mode = .ide; openFile(f) }   // File ▸ Open… outside
             } catch {
                 fatal = error.localizedDescription
                 starting = false
@@ -391,6 +402,37 @@ final class Workspace: ObservableObject {
         return true
     }
 
+    /// Saves the active file's text under another path in the project and opens it there; the original file on
+    /// disk keeps its last saved text. An existing target is overwritten only when `overwrite` is true.
+    func saveAs(_ rel: String, overwrite: Bool) {
+        guard let f = active, f.readOnlyNote == nil else { return }
+        if rel == f.path { save(); return }
+        if FileManager.default.fileExists(atPath: root + "/" + rel) && !overwrite { return }
+        let text = f.text
+        guarded("Save As") {
+            let _: SaveResponse = try await self.backend.request("PUT", "/api/file", body: ["path": rel, "text": text])
+            f.text = f.saved                       // the old tab goes back to what its file holds, then closes
+            self.closeFile(f.path)
+            await self.loadDir((rel as NSString).deletingLastPathComponent)
+            await self.loadAllFiles()
+            self.openFile(rel)
+            self.say("Saved as \(rel)")
+            await self.refreshGit()
+        }
+    }
+
+    /// Throws away the active file's unsaved edits: its text comes back from the disk.
+    func revert() {
+        guard let f = active else { return }
+        guarded("Revert") {
+            let r: FileResponse = try await self.backend.get("/api/file?path=\(self.backend.encoded(f.path))")
+            guard let t = r.text else { return }
+            f.text = t; f.saved = t; f.mtime = r.mtime ?? f.mtime; f.version += 1
+            await self.analyze(f)
+            self.say("Reverted \(PathTools.displayName(f.path))")
+        }
+    }
+
     func saveAll() {
         for f in open where f.dirty { activePath = f.path; save() }
     }
@@ -405,7 +447,37 @@ final class Workspace: ObservableObject {
         return ok
     }
 
+    static func clearRecentProjects() { UserDefaults.standard.removeObject(forKey: "recentProjects") }
+
+    /// A path inside the project for what the person typed, or nil (empty, absolute outside, or climbing out).
+    func projectPath(_ typed: String) -> String? {
+        var t = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.hasPrefix(root + "/") { t = String(t.dropFirst(root.count + 1)) }
+        guard !t.isEmpty, !t.hasPrefix("/"), !t.hasSuffix("/") else { return nil }
+        let norm = (t as NSString).standardizingPath
+        guard !norm.hasPrefix(".."), !norm.split(separator: "/").contains(".git") else { return nil }
+        return norm
+    }
+
+    /// The first free "untitled.txt", "untitled-2.txt"… at the project's top.
+    func untitledName() -> String {
+        var n = 1
+        while true {
+            let name = n == 1 ? "untitled.txt" : "untitled-\(n).txt"
+            if !FileManager.default.fileExists(atPath: root + "/" + name) && !open.contains(where: { $0.path == name }) {
+                return name
+            }
+            n += 1
+        }
+    }
+
+    /// Creates an empty file and opens it — never over an existing one (that one is opened instead).
     func newFile(_ rel: String) {
+        if FileManager.default.fileExists(atPath: root + "/" + rel) {
+            say("\(rel) exists already — opened it")
+            openFile(rel)
+            return
+        }
         guarded("New file") {
             let _: SaveResponse = try await self.backend.request("PUT", "/api/file", body: ["path": rel, "text": ""])
             await self.loadDir((rel as NSString).deletingLastPathComponent)

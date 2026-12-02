@@ -92,7 +92,14 @@ def apply(text, old, new, path="the file"):
 
     n = t.count(old)
     if n == 1:
-        return done(t.replace(old, new, 1), "line endings" if crlf else "")
+        i = t.find(old)
+        inside_indent = t[t.rfind("\n", 0, i) + 1:i]
+        # a snippet that starts inside a line's indentation ("  b = 2" in "    b = 2"): replaced as text, the first
+        # new line would get the file's extra spaces and the next ones not — broken indentation. Whole lines then.
+        # (only when the snippet itself starts with spaces: one copied from its first letter keeps the old behaviour,
+        # as its next lines are then written with the file's own indentation)
+        if not (inside_indent and not inside_indent.strip() and old[:1] in " \t" and "\n" in new):
+            return done(t.replace(old, new, 1), "line endings" if crlf else "")
     if n > 1:
         at = ", ".join(str(x) for x in _occurrences(t, old))
         raise EditError(f"the snippet occurs {n} times in {path} (lines {at}); add a neighbouring line to `old` so it "
@@ -128,3 +135,85 @@ def apply(text, old, new, path="the file"):
                         f"numbers), or read_file the range again:\n{near}")
     raise EditError(f"the snippet is not in {path}, and nothing in it looks similar — the file may have changed: "
                     f"read_file it again before editing")
+
+
+# ───────────────────────── what a small model gets wrong besides the snippet ─────────────────────────
+# A placeholder where code should be: "// ... rest of the code ...", "# existing code here", "<!-- unchanged -->".
+# Written into a file, it silently deletes everything it stands for.
+LAZY = re.compile(
+    r"^\s*(?:#|//|/\*+|<!--|--|;|\*)\s*(?:\.\.\.|…)?\s*(?:"
+    r"(?:the\s+)?(?:rest|remainder)\s+of\s+(?:the\s+)?(?:code|file|function|class|component|implementation|methods?"
+    r"|content|script|page|html|styles?)"
+    r"|(?:existing|unchanged|previous|original|remaining)\s+(?:code|content|implementation|methods?|functions?"
+    r"|lines?|html|markup|styles?)\b"
+    r"|(?:same|unchanged)\s+as\s+(?:before|above)"
+    r"|(?:keep|keeping)\s+(?:the\s+)?(?:existing|rest\s+of\s+the|remaining)\s+code\b"
+    r")", re.I | re.M)      # only a line that is nothing but such a comment
+LAZY_DOTS = re.compile(r"^\s*(?:#|//|/\*|<!--)\s*(?:\.\.\.|…)\s*(?:\*/|-->)?\s*$", re.M)   # a comment of just "..."
+
+
+def lazy(new, old=""):
+    """The first placeholder line in `new` that `old` does not have, or ""."""
+    for rx in (LAZY, LAZY_DOTS):
+        for m in rx.finditer(new):
+            line = new[new.rfind("\n", 0, m.start()) + 1:new.find("\n", m.end()) if "\n" in new[m.end():] else len(new)]
+            if line.strip() and line.strip() not in old:
+                return line.strip()
+    return ""
+
+
+def lazy_error(new, old="", path="the file"):
+    """An error for a placeholder that would replace real code, or ""."""
+    line = lazy(new, old)
+    if not line:
+        return ""
+    return (f"the new text for {path} contains a placeholder instead of code: “{line[:120]}”. Writing it would delete "
+            f"the code it stands for. Give the complete text — or change only the lines that differ with edit_file")
+
+
+def changed_region(before, after, around=2, cap=40):
+    """The edited place in `after` as read_file shows it (numbered, with context): the lines between what the two
+    texts share at the start and at the end — found by comparison, so a re-indented insert is found too."""
+    a, b = before.split("\n"), after.split("\n")
+    start = 0
+    while start < len(a) and start < len(b) and a[start] == b[start]:
+        start += 1
+    end_a, end_b = len(a), len(b)
+    while end_a > start and end_b > start and a[end_a - 1] == b[end_b - 1]:
+        end_a, end_b = end_a - 1, end_b - 1
+    if start == end_b and start == end_a:
+        return ""
+    s, e = max(0, start - around), min(len(b), max(end_b, start + 1) + around)
+    e = min(e, s + cap)
+    return "\n".join(f"{n + 1:5d}  {b[n]}" for n in range(s, e))
+
+
+def syntax_report(path, before, after):
+    """New syntax errors the change brought, from the editor's built-in checks (ui/diagnostics.py), or ""."""
+    try:
+        from ui import codeinfo, diagnostics
+        lang = codeinfo.detect_language(path, after)
+        was = [d for d in diagnostics.diagnose(before, lang) if d["severity"] == "error"] if before else []
+        now = [d for d in diagnostics.diagnose(after, lang) if d["severity"] == "error"]
+    except Exception:
+        return ""
+    if len(now) <= len(was):
+        return ""
+    shown = "; ".join(f"line {d['line']}: {d['message']}" for d in now[:3])
+    return f"warning: the file has syntax errors after this change ({lang}) — {shown}. Fix them before going on."
+
+
+def report(path, before, after, whole=False):
+    """What a tool says after a successful edit or write: the changed place as it now reads (not for a whole new
+    file) and any syntax error the change brought."""
+    parts = []
+    if not whole:
+        place = changed_region(before, after)
+        if place:
+            parts.append("The changed place now reads:\n" + place)
+    elif before:
+        parts.append(f"The file went from {len(before.splitlines())} to {len(after.splitlines())} lines.")
+    broken = syntax_report(path, before, after)
+    if broken:
+        parts.append(broken)
+    return ("\n" + "\n".join(parts)) if parts else ""

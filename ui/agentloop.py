@@ -181,11 +181,20 @@ WEB_NOTE = (" The internet is switched on for this chat: use web_search for curr
 
 
 def system_prompt(project_name, extra="", web=False, mode="manual", browser=False):
+    if mode == "auto":
+        action_rule = ("Edits and routine commands run immediately without asking — call edit_file, write_file or "
+                       "run directly in the same turn. Never announce an action and stop without calling the tool.")
+    elif mode == "edit":
+        action_rule = ("File edits apply immediately without asking; commands ask for approval. Call the tool "
+                       "directly in the same turn — never announce an action and stop without calling the tool.")
+    else:
+        action_rule = ("Every edit and command is approved by the user — call the tool directly in the same turn "
+                       "instead of only describing what you plan to do.")
     base = ("You are an autonomous coding agent inside a code editor, working on the project "
             f"'{project_name}'. Explore with list_dir, search and read_file before you answer questions "
             "about the code; do not guess file contents. When the request is ambiguous or a choice is the "
             "user's, call ask_user with 2-4 options instead of assuming. Make the smallest correct edit with "
-            "edit_file (every edit and command is approved by the user, so say briefly what you are doing). "
+            f"edit_file ({action_rule}) "
             "Never claim you ran or changed something you did not. Answer concisely. Files the user attached are "
             "quoted in their message.")
     return base + (PLAN_NOTE if mode == "plan" else "") + (WEB_NOTE if web else "") + (BROWSER_NOTE if browser else "") + extra
@@ -471,6 +480,9 @@ class Tools:
         except UnicodeDecodeError:
             return f"error: {path} is not UTF-8 text; it is not edited (saving would damage it)"
         from harness import edits
+        lazy = edits.lazy_error(new, old, path)
+        if lazy:
+            return f"error: {lazy}"
         try:
             updated, how = edits.apply(text, old, new, path)
         except edits.EditError as e:
@@ -480,18 +492,23 @@ class Tools:
         if not self._approve(_call_id, "edit", path=self.P.rel(full), old=shown_old, new=shown_new):
             return "the user rejected this edit"
         self.P.write(path, updated)
-        return f"edited {path}" + (f" (the snippet matched when {how} was ignored)" if how else "")
+        return (f"edited {path}" + (f" (the snippet matched when {how} was ignored)" if how else "")
+                + edits.report(path, text, updated))
 
     def write_file(self, path, content, _call_id="", **_):
+        from harness import edits
         full = self.P.resolve(path, must_exist=False)
         old = ""
         if os.path.exists(full):
             with open(full, encoding="utf-8", errors="replace") as f:
                 old = f.read()
+        lazy = edits.lazy_error(content, old, path)
+        if lazy:                                        # a whole file written with "... rest unchanged ..." in it
+            return f"error: {lazy}"
         if not self._approve(_call_id, "write", path=self.P.rel(full), old=old, new=content):
             return "the user rejected this write"
         self.P.write(path, content)
-        return f"wrote {path} ({len(content.splitlines())} lines)"
+        return f"wrote {path} ({len(content.splitlines())} lines)" + edits.report(path, old, content, whole=True)
 
     def run_command(self, command, _call_id="", **_):
         danger = None
@@ -673,6 +690,7 @@ def _stream_chat(engine_port, messages, think, run, tools=None, effort=None):
         raise RuntimeError("cannot reach the model server at " + ep.base if ep.remote
                            else "the model is not running — start it first (./llm start)")
     calls = []
+    indexed_calls = {}
     try:
         for raw in r:
             if run.cancelled:
@@ -689,11 +707,26 @@ def _stream_chat(engine_port, messages, think, run, tools=None, effort=None):
                     yield "reasoning", d["reasoning_content"]
                 if d.get("content"):
                     yield "content", d["content"]
-                calls += d.get("tool_calls") or []
+                for tc in d.get("tool_calls") or []:
+                    idx = tc.get("index")
+                    if idx is None:
+                        calls.append(tc)
+                        continue
+                    slot = indexed_calls.setdefault(idx, {"id": "", "type": "function",
+                                                          "function": {"name": "", "arguments": ""}})
+                    if tc.get("id"):
+                        slot["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        slot["function"]["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        slot["function"]["arguments"] += fn["arguments"]
                 if ch.get("stop_reason") == "repetition":     # the engine cut a runaway loop — say why
                     yield "note", "The model was repeating itself, so the answer was stopped."
     finally:
         r.close()
+    if indexed_calls:
+        calls = [indexed_calls[i] for i in sorted(indexed_calls)] + calls
     yield "calls", calls
 
 
@@ -784,6 +817,32 @@ def _previous_answer(messages):
     return ""
 
 
+_ACTION_INTENT_RE = re.compile(
+    r"(?:перечитаю|прочитаю|обновлю|исправлю|отредактирую|изменю|запущу|выполню|проверю|начинаю|"
+    r"внесу\s+изменения|создам\s+файл|удалю|вырежу|посмотрю\s+файл|открою\s+файл|"
+    r"\blet\s+me\s+(?:read|check|edit|update|fix|run|inspect|open|look\s+at)\b|"
+    r"\bi(?:'ll|\s+will)\s+(?:read|check|edit|update|fix|run|modify|write|create|remove|start)\b|"
+    r"\bnow\s+(?:let's|i'll|i\s+will)\b|\bstarting\s+the\s+(?:build|check|fix|edit)\b)",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_unexecuted_action(text):
+    """True when the model narrated that it is about to read/edit/run something and hit EOS without
+    emitting a tool_call (e.g. 'Перечитаю скрипт:' or 'Обновлю функцию поиска модуля:')."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    # Never nudge a reply that already contains a fenced code block (the user may have asked for a snippet).
+    if "```" in t:
+        return False
+    if t.endswith(":") and len(t) <= 1200:
+        return True
+    if len(t) <= 600 and _ACTION_INTENT_RE.search(t):
+        return True
+    return False
+
+
 def _echo_nudge(messages, previous):
     """The newest user message with a note that the previous reply must not be repeated — small models often
     copy the last assistant turn back (an identical greeting to every message)."""
@@ -851,6 +910,9 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
     previous = _previous_answer(messages)
     check_echo, retries = bool(previous), 0            # only the first reply to a new message can be an echo
     plan_asked = False        # Plan mode asks for approval exactly once per run, right after the plan itself
+    just_approved_plan = False
+    nudges = 0
+    MAX_NUDGES = 2
     from harness import guard as loopguard   # (`guard` below: the echo check)
     recent, fails = [], loopguard.Failures()   # the same call again and again; the same tool failing on one target
     limit, step = MAX_STEPS, -1
@@ -913,11 +975,26 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
                                "content": system_prompt(os.path.basename(project.root), system_extra, web, tools.mode,
                                                         browser=tools.browser is not None)}
                     convo.append(msg)
-                    convo.append({"role": "user", "content": "The plan is approved. Proceed with it now."})
+                    convo.append({"role": "user",
+                                  "content": "The plan is approved. Execute step 1 right now by calling the appropriate tool (read_file, edit_file, write_file, or run). Do not repeat the plan."})
+                    just_approved_plan = True
+                    nudges = 0
                     emit({"type": "note", "text": "Plan approved — continuing with edits."})
                     continue
+            # Local models often announce their next tool action ('Перечитаю скрипт:', 'Обновлю функцию:')
+            # and stop without emitting a tool_call. Nudge them automatically instead of stranding the user.
+            if (not lite and tools.mode != "plan" and nudges < MAX_NUDGES
+                    and (just_approved_plan or _looks_like_unexecuted_action(msg["content"]))):
+                nudges += 1
+                just_approved_plan = False
+                convo.append(msg)
+                convo.append({"role": "user",
+                              "content": "Execute the action now: call the appropriate tool (read_file, edit_file, write_file, or run) directly in this turn instead of describing it."})
+                continue
             convo.append(msg)
             return True
+        just_approved_plan = False
+        nudges = 0
         msg["tool_calls"] = [{"id": c.get("id") or f"call_{step}_{i}", "type": "function", "function": c["function"]}
                              for i, c in enumerate(calls)]
         convo.append(msg)

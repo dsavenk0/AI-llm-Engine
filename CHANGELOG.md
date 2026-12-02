@@ -5,6 +5,18 @@ All notable changes to AI-llm-Engine. Dates are 2026. Russian version: [CHANGELO
 ## Unreleased
 
 ### Added
+- **Live model activity status in LLM Editor:** while the assistant is working, the chat shows what the model is
+  actually doing — prompt prefill percentage, token progress and bar, thinking, active tool name, generating, or
+  waiting for approval — with an elapsed timer, instead of a silent spinner.
+- **Model-switch divider in chat:** switching models (from the editor, LLMBar or CLI) inserts a subtle wavy
+  `Switched to <model>` divider in the conversation and saves it with the chat.
+- **Unified chat history across Editor, CLI and Voice:** all three share `LLMBar/sessions/*.jsonl`, so chats
+  started in any of them can be continued, renamed and deleted from any other (existing Editor and Voice chats are
+  imported automatically).
+- **File menu like VS Code's** in the code editor: New Text File (⌘N, an `untitled.txt` in the project), New File…
+  (⌃⌥⌘N, any path, folders made), Open… (⌘O: a file — inside the project it opens in a tab, outside its folder
+  becomes the project), Open Recent, Save As… (⇧⌘S) and Revert File. New Chat moves to ⌥⌘N. A new file never
+  overwrites an existing one.
 - **Ternary Bonsai 2.5 27B** (Prism ML) runs in both of its versions. The MLX one
   (`prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit`), which used to be refused as needing its vendor's runtime, now runs
   on the built-in engine with no setting to turn on. The GGUF one (`prism-ml/Ternary-Bonsai-2.5-27B-GGUF`) runs on
@@ -36,6 +48,15 @@ All notable changes to AI-llm-Engine. Dates are 2026. Russian version: [CHANGELO
   (`./llm rm prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit`), not only its folder name or list number.
 
 ### Fixed
+- **Simplified Editor modes and fixed premature stop loops:** merged overlapping *Edit automatically* into *Auto*
+  (leaving three clear modes: Manual, Plan, Auto), made the system prompt mode-aware, fixed incremental OpenAI
+  `delta.tool_calls` chunk merging, and added automatic recovery when a local model narrates an edit/command
+  (e.g. `Перечитаю скрипт:`) and stops without emitting a tool call.
+- **The assistant's edits are safer.** A file is no longer overwritten with a placeholder such as
+  `// ... rest of the code ...` (the write is refused and the model asked for the complete text); after an edit
+  the model sees the changed lines as they now read, and is told at once when the change broke the file's syntax.
+  A multi-line edit whose first line was copied with part of its indentation keeps the file's indentation (it
+  used to break Python).
 - **The assistant no longer loops on an edit it cannot place.** A snippet whose indentation, tabs, trailing spaces,
   line endings or copied line numbers differ from the file is still applied when it matches one place; when it does
   not match, the error shows the file's real lines nearby. The same tool failing on the same file is flagged after

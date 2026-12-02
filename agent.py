@@ -793,13 +793,17 @@ class Agent:
     def t_write_file(self, path, content):
         full = self.path(path)
         old = open(full, errors="replace").read() if os.path.exists(full) else ""
+        from harness import edits
+        lazy = edits.lazy_error(content, old, path)
+        if lazy:                                        # a whole file written with "... rest unchanged ..." in it
+            return f"error: {lazy}"
         self.show_diff(path, old, content)
         if not self.confirm(T("Write {path}?").format(path=path), kind="edit", label=T("file edits")):
             return "user declined the write"
         os.makedirs(os.path.dirname(full), exist_ok=True)
         with open(full, "w") as f:
             f.write(content)
-        return f"wrote {path} ({len(content.splitlines())} lines)"
+        return f"wrote {path} ({len(content.splitlines())} lines)" + edits.report(path, old, content, whole=True)
 
     # ── saved skills (harness/skills.py): read freely; a save or delete asks, outside the project even in /auto
     def t_use_skill(self, name):
@@ -833,6 +837,9 @@ class Agent:
         with open(full, errors="replace", newline="") as f:
             text = f.read()
         from harness import edits
+        lazy = edits.lazy_error(new, old, path)
+        if lazy:
+            return f"error: {lazy}"
         try:
             updated, how = edits.apply(text, old, new, path)
         except edits.EditError as e:
@@ -842,7 +849,8 @@ class Agent:
             return "user declined the edit"
         with open(full, "w", newline="") as f:
             f.write(updated)
-        return f"edited {path}" + (f" (the snippet matched when {how} was ignored)" if how else "")
+        return (f"edited {path}" + (f" (the snippet matched when {how} was ignored)" if how else "")
+                + edits.report(path, text, updated))
 
     def t_run(self, command):
         self.say(CY("$ " + command))

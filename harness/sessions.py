@@ -166,8 +166,161 @@ def _repair(messages):
     return out
 
 
+def import_editor_chats(directory=None, editor_dir=None):
+    """Bring chats saved by LLM Editor (`editor-chats/*.json`) into the shared `sessions/` directory
+    so CLI (`llm -c`, `llm chats`, menu) and Editor always see the same conversations."""
+    from harness import chats as editor_chats
+    d = directory or default_dir()
+    ed = editor_dir or editor_chats.default_dir()
+    try:
+        names = [n for n in os.listdir(ed) if n.endswith(".json")]
+    except OSError:
+        return 0
+    imported = 0
+    for name in names:
+        try:
+            with open(os.path.join(ed, name), encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, list):
+            continue
+        for s in data:
+            if not isinstance(s, dict) or not isinstance(s.get("id"), str):
+                continue
+            sid = s.get("sessionID") if isinstance(s.get("sessionID"), str) and s.get("sessionID") else s["id"]
+            if "/" in sid or "\\" in sid or ".." in sid:
+                continue
+            target = os.path.join(d, sid + ".jsonl")
+            if os.path.exists(target):
+                continue
+            msgs = editor_chats.messages(s)
+            if not msgs:
+                continue
+            upd = s.get("updated")
+            ts = (float(upd) + editor_chats.REFERENCE_DATE) if isinstance(upd, (int, float)) else time.time()
+            title = s.get("title") if isinstance(s.get("title"), str) else ""
+            if not title or title == "New chat":
+                first = next((m for m in msgs if m.get("role") == "user"), None)
+                title = title_for(_text(first["content"])) if first else ""
+            os.makedirs(d, exist_ok=True)
+            with open(target, "w", encoding="utf-8") as out:
+                out.write(json.dumps({"chat": sid, "created": ts, "project": None, "title": title}, ensure_ascii=False) + "\n")
+                for m in msgs:
+                    out.write(json.dumps({"m": m}, ensure_ascii=False) + "\n")
+            try:
+                os.utime(target, (ts, ts))
+            except OSError:
+                pass
+            imported += 1
+    return imported
+
+
+def _remove_from_editor_chats(chat_id, editor_dir=None):
+    """Also remove `chat_id` from LLM Editor's `editor-chats/*.json` so a deleted chat stays deleted everywhere."""
+    from harness import chats as editor_chats
+    ed = editor_dir or editor_chats.default_dir()
+    try:
+        names = [n for n in os.listdir(ed) if n.endswith(".json")]
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(ed, name)
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, list):
+            continue
+        kept = [s for s in data if not (isinstance(s, dict) and (s.get("id") == chat_id or s.get("sessionID") == chat_id))]
+        if len(kept) != len(data):
+            tmp = f"{path}.{os.getpid()}.tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(kept, f, ensure_ascii=False)
+                os.replace(tmp, path)
+            except OSError:
+                pass
+
+
+def import_voice_chats(directory=None, voice_file=None):
+    """Bring chats saved by LLM Voice (`voice-chats.json`) into the shared `sessions/` directory."""
+    from harness import chats as editor_chats
+    d = directory or default_dir()
+    vf = voice_file or os.path.expanduser("~/Library/Application Support/LLMBar/voice-chats.json")
+    try:
+        with open(vf, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return 0
+    items = data.get("chats") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return 0
+    imported = 0
+    for c in items:
+        if not isinstance(c, dict) or not isinstance(c.get("id"), str):
+            continue
+        sid = c.get("sessionID") if isinstance(c.get("sessionID"), str) and c.get("sessionID") else c["id"]
+        if "/" in sid or "\\" in sid or ".." in sid:
+            continue
+        target = os.path.join(d, sid + ".jsonl")
+        if os.path.exists(target):
+            continue
+        turns = c.get("turns") if isinstance(c.get("turns"), list) else []
+        msgs = [{"role": t["role"], "content": t["text"]}
+                for t in turns
+                if isinstance(t, dict) and t.get("role") in ("user", "assistant")
+                and isinstance(t.get("text"), str) and t["text"].strip()]
+        if not msgs:
+            continue
+        upd = c.get("updated")
+        ts = (float(upd) + editor_chats.REFERENCE_DATE) if isinstance(upd, (int, float)) else time.time()
+        title = c.get("title") if isinstance(c.get("title"), str) else ""
+        if not title or title == "New chat":
+            first = next((m for m in msgs if m.get("role") == "user"), None)
+            title = title_for(_text(first["content"])) if first else ""
+        os.makedirs(d, exist_ok=True)
+        with open(target, "w", encoding="utf-8") as out:
+            out.write(json.dumps({"chat": sid, "created": ts, "project": None, "title": title}, ensure_ascii=False) + "\n")
+            for m in msgs:
+                out.write(json.dumps({"m": m}, ensure_ascii=False) + "\n")
+        try:
+            os.utime(target, (ts, ts))
+        except OSError:
+            pass
+        imported += 1
+    return imported
+
+
+def _remove_from_voice_chats(chat_id, voice_file=None):
+    """Also remove `chat_id` from LLM Voice's `voice-chats.json` so a deleted chat stays deleted everywhere."""
+    vf = voice_file or os.path.expanduser("~/Library/Application Support/LLMBar/voice-chats.json")
+    try:
+        with open(vf, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict) or not isinstance(data.get("chats"), list):
+        return
+    kept = [c for c in data["chats"]
+            if not (isinstance(c, dict) and (c.get("id") == chat_id or c.get("sessionID") == chat_id))]
+    if len(kept) != len(data["chats"]):
+        data["chats"] = kept
+        tmp = f"{vf}.{os.getpid()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp, vf)
+        except OSError:
+            pass
+
+
 def all_chats(directory=None):
     """Every saved chat, the most recently used first."""
+    if directory is None and not os.environ.get("LLM_SESSIONS_DIR"):
+        import_editor_chats()
+        import_voice_chats()
     d = directory or default_dir()
     try:
         names = [n for n in os.listdir(d) if n.endswith(".jsonl")]
@@ -215,6 +368,9 @@ def fork(chat, directory=None):
 def delete(chat):
     try:
         os.remove(chat.path)
+        if not os.environ.get("LLM_SESSIONS_DIR") and os.path.dirname(os.path.abspath(chat.path)) == os.path.abspath(default_dir()):
+            _remove_from_editor_chats(chat.id)
+            _remove_from_voice_chats(chat.id)
         return True
     except OSError:
         return False

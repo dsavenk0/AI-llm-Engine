@@ -92,9 +92,10 @@ eq(failedCard.apply(.toolResult(id: "i2", name: "generate_image", ok: false, sum
    "a failed image tool removes its unfinished card")
 
 // ── modes and effort
-eq(AgentMode.manual.next, .edit, "shift+tab goes to the next mode")
+eq(AgentMode.manual.next, .plan, "shift+tab goes to the next mode")
 eq(AgentMode.auto.next, .manual, "…and wraps around")
-check(AgentMode.edit.autoEdit && AgentMode.auto.autoEdit && !AgentMode.manual.autoEdit && !AgentMode.plan.autoEdit, "who applies edits unasked")
+check(AgentMode.auto.autoEdit && !AgentMode.manual.autoEdit && !AgentMode.plan.autoEdit, "who applies edits unasked")
+eq(AgentMode.fromSaved("edit"), .auto, "retired edit mode migrates to auto")
 eq(EffortScale.positions(levels: [], supportsThinking: true), ["off", "on"], "no named levels: off / on")
 eq(EffortScale.positions(levels: ["low", "medium", "high"], supportsThinking: true), ["off", "low", "medium", "high"], "named levels")
 eq(EffortScale.positions(levels: ["low"], supportsThinking: false), [], "a model that does not reason has no control")

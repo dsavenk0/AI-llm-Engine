@@ -111,7 +111,9 @@ class TestWritingAndRunning(unittest.TestCase):
         a = make_agent({"f.py": "x = 1\ny = 1\nz = 2\n"})
         self.assertIn("not in f.py", quiet(a.t_edit_file, "f.py", "nope", "q"))
         self.assertIn("occurs 2 times", quiet(a.t_edit_file, "f.py", "= 1", "= 9"))
-        self.assertEqual(quiet(a.t_edit_file, "f.py", "z = 2", "z = 3"), "edited f.py")
+        out = quiet(a.t_edit_file, "f.py", "z = 2", "z = 3")
+        self.assertTrue(out.startswith("edited f.py"), out)
+        self.assertIn("    3  z = 3", out)                       # the model sees the place as it now reads
         with open(os.path.join(a.root, "f.py")) as f:
             self.assertEqual(f.read(), "x = 1\ny = 1\nz = 3\n")
 
@@ -290,7 +292,7 @@ class TestModelLoop(unittest.TestCase):
             self.assertEqual(f.read(), "x = 2\n")
         roles = [m["role"] for m in a.messages]
         self.assertEqual(roles, ["system", "user", "assistant", "tool", "assistant"])
-        self.assertEqual(a.messages[3]["content"], "edited app.py")
+        self.assertTrue(a.messages[3]["content"].startswith("edited app.py"))
         self.assertEqual(a.messages[3]["tool_call_id"], "c1")
         # the second request carried the tool result back to the model
         self.assertEqual(Scripted.requests[1]["messages"][-1]["role"], "tool")

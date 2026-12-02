@@ -14,8 +14,10 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
     init(llmRoot: String, enginePort: Int) {
         let w = Workspace(llmRoot: llmRoot, enginePort: enginePort)
         ws = w
-        chat = ChatStore(ws: w)
+        let c = ChatStore(ws: w)
+        chat = c
         super.init()
+        w.onModelChange = { [weak c] model in c?.recordModelSwitch(to: model) }
     }
 
     private static let frameKey = "editorWindowFrame"
@@ -36,6 +38,7 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
 
     func windowDidResize(_ notification: Notification) { rememberFrame() }
     func windowDidMove(_ notification: Notification) { rememberFrame() }
+    func windowDidBecomeKey(_ notification: Notification) { chat.syncFromShared() }
 
     func show(near other: NSWindow?) {
         let host = NSHostingView(rootView: RootView(ws: ws, chat: chat, modules: ws.modules))
@@ -156,7 +159,7 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
 
 /// The editor as a module of the one app: owns the editor windows, their menu and the unsaved-files check.
 @MainActor
-final class EditorModule: NSObject, NSMenuItemValidation {
+final class EditorModule: NSObject, NSMenuItemValidation, NSMenuDelegate {
     static let shared = EditorModule()
 
     private var controllers: [EditorWindowController] = []
@@ -387,6 +390,111 @@ final class EditorModule: NSObject, NSMenuItemValidation {
     @objc func newEditorWindow() { newWindow(project: nil) }
     @objc func chooseProject() { current?.chooseProject() }
     @objc func save() { current?.ws.save() }
+
+    // MARK: File menu: new / open / save as / revert, as in VS Code
+
+    /// ⌘N: an empty "untitled.txt" (-2, -3…) at the project's top, opened — the editor's files live on disk.
+    @objc func newTextFile() {
+        guard let ws = current?.ws, !ws.root.isEmpty else { return }
+        ws.mode = .ide
+        ws.newFile(ws.untitledName())
+    }
+
+    /// ⌃⌥⌘N: asks for the new file's path in the project (folders are created; an existing file is opened).
+    @objc func newFileNamed() {
+        guard let ws = current?.ws, !ws.root.isEmpty else { return }
+        let a = NSAlert()
+        a.messageText = "New File"
+        a.informativeText = "Path inside \(ws.projectName), e.g. src/app.py"
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        field.stringValue = ws.active.map { ($0.path as NSString).deletingLastPathComponent }.map { $0.isEmpty ? "" : $0 + "/" } ?? ""
+        a.accessoryView = field
+        a.addButton(withTitle: "Create"); a.addButton(withTitle: "Cancel")
+        a.window.initialFirstResponder = field
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        guard let rel = ws.projectPath(field.stringValue) else {
+            ws.say("“\(field.stringValue)” is not a file path inside the project", bad: true); return
+        }
+        ws.mode = .ide
+        ws.newFile(rel)
+    }
+
+    /// ⌘O: a file from anywhere — inside the project it opens in a tab; outside, its folder becomes the project.
+    @objc func openAnything() {
+        guard let c = current else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        if !c.ws.root.isEmpty { panel.directoryURL = URL(fileURLWithPath: c.ws.root) }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let path = url.resolvingSymlinksInPath().path
+        var isDir: ObjCBool = false
+        FileManager.default.fileExists(atPath: path, isDirectory: &isDir)
+        if isDir.boolValue { c.switchProject(to: path); return }
+        let root = (c.ws.root as NSString).resolvingSymlinksInPath
+        if !root.isEmpty, path.hasPrefix(root + "/") {
+            c.ws.mode = .ide
+            c.ws.openFile(String(path.dropFirst(root.count + 1)))
+        } else {
+            c.ws.pendingOpen = url.lastPathComponent              // opened once its folder is the project
+            c.switchProject(to: url.deletingLastPathComponent().path)
+        }
+    }
+
+    /// ⇧⌘S: the active file under another path in the project.
+    @objc func saveAs() {
+        guard let ws = current?.ws, let f = ws.active else { return }
+        let panel = NSSavePanel()
+        panel.directoryURL = URL(fileURLWithPath: ws.root + "/" + (f.path as NSString).deletingLastPathComponent)
+        panel.nameFieldStringValue = (f.path as NSString).lastPathComponent
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let root = (ws.root as NSString).resolvingSymlinksInPath
+        let target = url.deletingLastPathComponent().resolvingSymlinksInPath().path + "/" + url.lastPathComponent
+        guard target.hasPrefix(root + "/"), let rel = ws.projectPath(String(target.dropFirst(root.count + 1))) else {
+            ws.say("Save As works inside the project folder", bad: true); return
+        }
+        ws.saveAs(rel, overwrite: true)              // the save panel has asked about replacing an existing file
+    }
+
+    /// Throws away the active file's unsaved edits (asks first when there are any).
+    @objc func revertFile() {
+        guard let ws = current?.ws, let f = ws.active else { return }
+        if f.dirty {
+            let a = NSAlert()
+            a.messageText = "Revert \(PathTools.displayName(f.path))?"
+            a.informativeText = "Unsaved edits are lost; the file comes back as it is on disk."
+            a.addButton(withTitle: "Revert"); a.addButton(withTitle: "Cancel")
+            guard a.runModal() == .alertFirstButtonReturn else { return }
+        }
+        ws.revert()
+    }
+
+    @objc func openRecent(_ sender: NSMenuItem) {
+        if let p = sender.representedObject as? String { current?.switchProject(to: p) }
+    }
+    @objc func clearRecent() { Workspace.clearRecentProjects() }
+
+    /// Open Recent is filled each time it opens: the projects of this Mac, newest first.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu.title == "Open Recent" else { return }
+        menu.removeAllItems()
+        let recent = Workspace.recentProjects
+        for p in recent {
+            let i = NSMenuItem(title: (p as NSString).lastPathComponent, action: #selector(openRecent(_:)), keyEquivalent: "")
+            i.target = self
+            i.representedObject = p
+            i.toolTip = p
+            menu.addItem(i)
+        }
+        if recent.isEmpty { menu.addItem(NSMenuItem(title: "No recent projects", action: nil, keyEquivalent: "")) }
+        menu.addItem(.separator())
+        let clear = NSMenuItem(title: "Clear Recently Opened", action: #selector(clearRecent), keyEquivalent: "")
+        clear.target = self
+        clear.isEnabled = !recent.isEmpty
+        menu.addItem(clear)
+    }
     @objc func saveAll() { current?.ws.saveAll() }
     @objc func closeTab() { if let ws = current?.ws, let p = ws.activePath { ws.closeFile(p) } }
     @objc func toggleLayout() { if let ws = current?.ws { ws.mode = ws.mode == .chat ? .ide : .chat } }
@@ -450,7 +558,13 @@ final class EditorModule: NSObject, NSMenuItemValidation {
         if item.action == #selector(toggleStatusBar) { item.state = ViewPrefs.shared.statusBar ? .on : .off }
         if item.action == #selector(zoomIn) { return ViewPrefs.shared.zoom < 2.0 }
         if item.action == #selector(zoomOut) { return ViewPrefs.shared.zoom > 0.7 }
-        if item.action == #selector(save) || item.action == #selector(closeTab) { return current?.ws.active != nil }
+        if item.action == #selector(save) || item.action == #selector(saveAs) || item.action == #selector(revertFile) {
+            return current?.ws.active != nil
+        }
+        if item.action == #selector(closeTab) { return current?.ws.activeTab != nil }
+        if item.action == #selector(newTextFile) || item.action == #selector(newFileNamed) {
+            return !(current?.ws.root.isEmpty ?? true)
+        }
         if item.action == #selector(chooseProject) || item.action == #selector(newChat) { return current != nil }
         return true
     }
@@ -470,13 +584,23 @@ final class EditorModule: NSObject, NSMenuItemValidation {
             return i
         }
         main.addItem(AppMenus.applicationMenu())
-        add("File", [item("New Chat", #selector(newChat), "n"),
-                     item("New Window", #selector(newEditorWindow), "n", [.command, .shift]),
-                     item("Open Folder…", #selector(chooseProject), "o"), .separator(),
+        let recentItem = NSMenuItem(title: "Open Recent", action: nil, keyEquivalent: "")
+        let recentMenu = NSMenu(title: "Open Recent")
+        recentMenu.delegate = self
+        recentItem.submenu = recentMenu
+        add("File", [item("New Text File", #selector(newTextFile), "n"),
+                     item("New File…", #selector(newFileNamed), "n", [.command, .option, .control]),
+                     item("New Chat", #selector(newChat), "n", [.command, .option]),
+                     item("New Window", #selector(newEditorWindow), "n", [.command, .shift]), .separator(),
+                     item("Open…", #selector(openAnything), "o"),
+                     item("Open Folder…", #selector(chooseProject)),
+                     recentItem, .separator(),
                      item("New Terminal", #selector(showTerminal)),
                      item("New Browser", #selector(showBrowser)),
                      .separator(),
-                     item("Save", #selector(save), "s"), item("Save All", #selector(saveAll), "s", [.command, .option]),
+                     item("Save", #selector(save), "s"), item("Save As…", #selector(saveAs), "s", [.command, .shift]),
+                     item("Save All", #selector(saveAll), "s", [.command, .option]),
+                     item("Revert File", #selector(revertFile)),
                      item("Close Tab", #selector(closeTab), "w"), .separator(),
                      item("Open Voice Chat", #selector(openVoiceChat)),
                      item("Open LLMBar Panel", #selector(openPanel))])

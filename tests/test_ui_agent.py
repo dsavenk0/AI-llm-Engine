@@ -748,3 +748,16 @@ class TestStuckAgent(Base):
         ev = self.agent("list")
         self.assertEqual(ev[-1]["type"], "error")
         self.assertIn("same list_dir call three times", ev[-1]["message"])
+
+    def test_narrated_action_without_tool_call_is_nudged_to_execute(self):
+        # Local models often say "Перечитаю скрипт:" or "Обновлю файл:" and stop without emitting a tool_call.
+        ScriptedEngine.script = [
+            [text("Обновлю файл src/app.py:")],
+            [call(1, "edit_file", {"path": "src/app.py", "old": "return 1", "new": "return 2"})],
+            [text("Готово.")],
+        ]
+        ev = self.agent("поменяй на 2", mode="auto")
+        self.assertEqual(ev[-1]["type"], "done")
+        with open(os.path.join(self.root, "src/app.py")) as f:
+            self.assertIn("return 2", f.read())
+        self.assertEqual(len(ScriptedEngine.seen), 3)

@@ -661,8 +661,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(400, f"bad request: {type(e).__name__}: {e}")
 
     # ---- API
-    def api_info(self, P, q, body):
-        eng = None
+    def _engine_info(self):
         try:
             ep = self.server.endpoint
             if ep.remote:                         # a remote server: the OpenAI model list is all there is to ask
@@ -670,20 +669,27 @@ class Handler(BaseHTTPRequestHandler):
                 with urllib.request.urlopen(req, timeout=4) as r:
                     listing = json.load(r)
                 ids = [m.get("id") for m in listing.get("data", [])]
-                eng = {"model": ep.model if ep.model != "local" else (ids[0] if ids else "remote"),
-                       "state": "remote", "context": None, "vision": False, "vision_capable": False}
-            else:
-                with urllib.request.urlopen(ep.health_url, timeout=1.5) as r:
-                    h = json.load(r)
-                eng = {"model": h.get("model"), "state": h.get("state"), "context": h.get("context"),
-                       "vision": bool(h.get("vision")), "vision_capable": bool(h.get("vision_capable")),
-                       "efforts": [e for e in (h.get("efforts") or []) if isinstance(e, str)],
-                       "thinking_supported": h.get("thinking_supported", True) is not False}
+                return {"model": ep.model if ep.model != "local" else (ids[0] if ids else "remote"),
+                        "state": "remote", "context": None, "vision": False, "vision_capable": False}
+            with urllib.request.urlopen(ep.health_url, timeout=1.5) as r:
+                h = json.load(r)
+            return {"model": h.get("model"), "state": h.get("state"), "context": h.get("context"),
+                    "vision": bool(h.get("vision")), "vision_capable": bool(h.get("vision_capable")),
+                    "efforts": [e for e in (h.get("efforts") or []) if isinstance(e, str)],
+                    "thinking_supported": h.get("thinking_supported", True) is not False,
+                    "progress": h.get("progress"), "busy": bool(h.get("busy"))}
         except (OSError, ValueError):
-            pass
+            return None
+
+    def api_info(self, P, q, body):
+        eng = self._engine_info()
         return self._json(200, {"root": P.root, "name": os.path.basename(P.root), "engine": eng,
                                 "git": P.git_status(), "remote": self.server.endpoint.remote,
                                 "endpoint": self.server.endpoint.base if self.server.endpoint.remote else None})
+
+    def api_engine(self, P, q, body):
+        """Lightweight engine health poll (no git status) — used every second while a reply is in flight."""
+        return self._json(200, {"engine": self._engine_info()})
 
     def api_endpoint(self, P, q, body):
         """GET: where the model is. PUT {url, key, model, confirm} points the assistant at another server

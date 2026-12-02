@@ -122,6 +122,42 @@ class TestStore(unittest.TestCase):
             self.assertEqual(sessions.prune(self.dir), 3)               # two too old + one beyond the limit
         self.assertEqual(sorted(c.title for c in sessions.all_chats(self.dir)), ["q3", "q4"])
 
+    def test_editor_chats_import_and_delete_stay_in_sync(self):
+        from harness import chats as editor_chats
+        ed_dir = tempfile.mkdtemp()
+        s = editor_chats.new_session()
+        editor_chats.add_turn(s, "user", "fix Evil Portal")
+        editor_chats.add_turn(s, "assistant", "Done.", reasoning="checked script")
+        editor_chats.save("/work/proj", [s], ed_dir)
+        self.assertEqual(sessions.import_editor_chats(self.dir, ed_dir), 1)
+        got = sessions.all_chats(self.dir)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0].id, s["id"])
+        self.assertEqual(got[0].title, "fix Evil Portal")
+        self.assertEqual([m["content"] for m in got[0].messages], ["fix Evil Portal", "Done."])
+        self.assertEqual(got[0].messages[1].get("reasoning_content"), "checked script")
+        # second import is a no-op
+        self.assertEqual(sessions.import_editor_chats(self.dir, ed_dir), 0)
+        # removing from editor-chats keeps it deleted
+        sessions._remove_from_editor_chats(s["id"], ed_dir)
+        self.assertEqual(editor_chats.load("/work/proj", ed_dir), [])
+
+    def test_voice_chats_import_and_delete_stay_in_sync(self):
+        vf = os.path.join(tempfile.mkdtemp(), "voice-chats.json")
+        with open(vf, "w", encoding="utf-8") as f:
+            json.dump({"chats": [{"id": "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", "title": "Voice Q",
+                                  "custom": False, "updated": 780000000.0,
+                                  "turns": [{"role": "user", "text": "hello voice"},
+                                            {"role": "assistant", "text": "hi back"}]}]}, f)
+        self.assertEqual(sessions.import_voice_chats(self.dir, vf), 1)
+        got = sessions.all_chats(self.dir)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0].title, "Voice Q")
+        self.assertEqual([m["content"] for m in got[0].messages], ["hello voice", "hi back"])
+        sessions._remove_from_voice_chats("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", vf)
+        with open(vf, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["chats"], [])
+
 
 class TestParse(unittest.TestCase):
     def test_flags(self):

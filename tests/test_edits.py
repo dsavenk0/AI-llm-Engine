@@ -89,3 +89,48 @@ class TestGuard(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestWhatTheModelIsTold(unittest.TestCase):
+    def test_placeholders_that_would_delete_code_are_caught_and_ordinary_comments_are_not(self):
+        for bad in ("// ... rest of the code ...", "# existing code here", "<!-- rest of the file unchanged -->",
+                    "    // ...", "/* remaining methods stay the same */", "// same as before", "# keep existing code"):
+            self.assertTrue(edits.lazy(f"def f():\n{bad}\n    return 1\n"), bad)
+        for fine in ("x = rest_of_code()", "# Rest API client", "return v  # previous code", "# keep the existing handlers",
+                     "# other functions below are helpers", "// existing users are migrated in v2", "print('...')"):
+            self.assertEqual(edits.lazy(fine), "", fine)
+        self.assertEqual(edits.lazy("# ... rest of the code ...", old="# ... rest of the code ..."), "")  # was there
+        self.assertIn("placeholder", edits.lazy_error("// ... existing code ...", "", "a.js"))
+
+    def test_the_changed_place_is_shown_numbered_even_when_reindented(self):
+        before = "def f():\n    a = 1\n    b = 2\n    return a\n"
+        after, _ = edits.apply(before, "  b = 2", "  b = 3\n  c = 4")             # forgiven: re-indented to 4
+        place = edits.changed_region(before, after)
+        self.assertIn("    3      b = 3", place)
+        self.assertIn("    4      c = 4", place)
+        self.assertIn("    2      a = 1", place)                                   # context around it
+
+    def test_a_syntax_error_the_change_brings_is_reported_not_one_that_was_there(self):
+        ok = "def f():\n    return 1\n"
+        self.assertIn("syntax errors", edits.report("a.py", ok, "def f(:\n    return 1\n"))
+        self.assertEqual(edits.syntax_report("a.py", "def f(:\n", "def f(:\n  x = 1\n"), "")      # already broken
+        self.assertIn("'{' is never closed", edits.report("a.js", "f();\n", "function f() {\n"))
+        self.assertIn("went from 2 to 3 lines", edits.report("a.py", ok, ok + "x = 1\n", whole=True))
+
+
+class TestIndentation(unittest.TestCase):
+    """Every way a model copies an indented line must leave the file's indentation right."""
+
+    BEFORE = "def f():\n    a = 1\n    b = 2\n    return a\n"
+    WANT = "def f():\n    a = 1\n    b = 3\n    c = 4\n    return a\n"
+
+    def test_every_copy_of_an_indented_line_keeps_python_valid(self):
+        for old, new in (("  b = 2", "  b = 3\n  c = 4"),               # partial indentation, consistent inside
+                         ("b = 2", "b = 3\n    c = 4"),                 # from its first letter, next lines absolute
+                         ("    b = 2", "    b = 3\n    c = 4"),         # exact
+                         ("\tb = 2", "\tb = 3\n\tc = 4"),               # a tab where the file has spaces
+                         ("    2      b = 2", "    2      b = 3\n    3      c = 4")):   # read_file's numbers copied
+            with self.subTest(old=old):
+                out, _ = edits.apply(self.BEFORE, old, new)
+                self.assertEqual(out, self.WANT)
+                compile(out, "f.py", "exec")

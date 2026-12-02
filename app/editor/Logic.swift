@@ -769,30 +769,33 @@ struct UTF8Stream {
 // MARK: - how much the assistant may do on its own, and how hard it thinks
 
 enum AgentMode: String, CaseIterable, Codable, Identifiable {
-    case manual, edit, plan, auto
+    case manual, plan, auto
     var id: String { rawValue }
+
+    /// Migrates the retired "edit" mode saved by earlier builds to `.auto`.
+    static func fromSaved(_ raw: String?) -> AgentMode {
+        if raw == "edit" { return .auto }
+        return raw.flatMap(AgentMode.init(rawValue:)) ?? .manual
+    }
 
     var title: String {
         switch self {
         case .manual: return "Manual"
-        case .edit: return "Edit automatically"
         case .plan: return "Plan"
         case .auto: return "Auto"
         }
     }
-    var short: String { self == .edit ? "Edit" : title }
+    var short: String { title }
     var detail: String {
         switch self {
         case .manual: return "Asks for approval before every edit and command."
-        case .edit: return "Applies file edits right away; every command still asks."
-        case .plan: return "Explores the project and presents a plan; asks once before acting on it, then edits automatically."
-        case .auto: return "Edits and runs commands without asking; only dangerous commands (rm -rf, sudo, git push…) ask."
+        case .plan: return "Explores the project and presents a plan; asks once before acting, then executes automatically."
+        case .auto: return "Edits files and runs commands automatically; only dangerous commands (rm -rf, sudo, git push…) ask."
         }
     }
     var symbol: String {
         switch self {
         case .manual: return "hand.raised"
-        case .edit: return "chevron.left.forwardslash.chevron.right"
         case .plan: return "list.bullet.clipboard"
         case .auto: return "bolt"
         }
@@ -803,7 +806,7 @@ enum AgentMode: String, CaseIterable, Codable, Identifiable {
         return all[(all.firstIndex(of: self)! + 1) % all.count]
     }
     /// File edits are applied without asking.
-    var autoEdit: Bool { self == .edit || self == .auto }
+    var autoEdit: Bool { self == .auto }
 }
 
 /// The Effort control: "off", then the model's levels (or a single "on" when it names none).

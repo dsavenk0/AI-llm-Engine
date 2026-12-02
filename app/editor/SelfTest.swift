@@ -161,6 +161,40 @@ func runSelfTest(_ ws: Workspace, root: String) {
         let round = (try? JSONEncoder().encode([withChoice])).flatMap { try? JSONDecoder().decode([ChatSession].self, from: $0) }
         check(round?.first?.knowledge == [3] && round?.first?.knowledgeChat == true, "the knowledge choice is saved with the chat")
 
+        // File menu: new files never overwrite, paths stay in the project, Save As keeps the original, Revert reloads
+        check(ws.untitledName() == "untitled.txt", "the first new text file is untitled.txt")
+        ws.newFile("untitled.txt")
+        for _ in 0..<50 where ws.activePath != "untitled.txt" { try? await Task.sleep(nanoseconds: 100_000_000) }
+        check(FileManager.default.fileExists(atPath: root + "/untitled.txt"), "New Text File creates it on disk")
+        check(ws.untitledName() == "untitled-2.txt", "the next one is untitled-2.txt")
+        ws.newFile("hello.py")                                  // exists: opened, not emptied
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        let keep = (try? String(contentsOfFile: root + "/hello.py", encoding: .utf8)) ?? ""
+        check(keep.contains("class Greeter"), "a new file with an existing name does not empty it")
+        check(ws.projectPath("../etc/passwd") == nil && ws.projectPath("/etc/hosts") == nil && ws.projectPath(".git/x") == nil,
+              "paths out of the project are refused")
+        check(ws.projectPath("src/new.py") == "src/new.py" && ws.projectPath(root + "/a/b.txt") == "a/b.txt",
+              "project paths are accepted, absolute ones inside too")
+        ws.openFile("hello.py")
+        for _ in 0..<50 where ws.active?.path != "hello.py" { try? await Task.sleep(nanoseconds: 100_000_000) }
+        if let f = ws.active {
+            f.text += "\n# edited in the buffer\n"; f.version += 1
+            ws.saveAs("copy/hello_copy.py", overwrite: true)
+            for _ in 0..<50 where ws.active?.path != "copy/hello_copy.py" { try? await Task.sleep(nanoseconds: 100_000_000) }
+            let copy = (try? String(contentsOfFile: root + "/copy/hello_copy.py", encoding: .utf8)) ?? ""
+            let original = (try? String(contentsOfFile: root + "/hello.py", encoding: .utf8)) ?? ""
+            check(copy.contains("# edited in the buffer"), "Save As writes the buffer to the new path (folders made)")
+            check(!original.contains("# edited in the buffer") && !ws.open.contains { $0.path == "hello.py" },
+                  "the original file keeps its saved text and its tab closes")
+        }
+        if let c = ws.active {
+            c.text = "scribbled"; c.version += 1
+            ws.revert()
+            for _ in 0..<50 where ws.active?.dirty == true { try? await Task.sleep(nanoseconds: 100_000_000) }
+            check(ws.active?.text.contains("# edited in the buffer") == true && ws.active?.dirty == false,
+                  "Revert brings the text back from the disk")
+        }
+
         // the assistant's browser tools on the Preview tab's own page (PageDriver): open, read, click, what it logged
         let page = NSTemporaryDirectory() + "llm-selftest-page.html"
         try? """

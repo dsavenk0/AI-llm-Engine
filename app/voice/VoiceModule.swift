@@ -253,8 +253,11 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         dialogMode = UserDefaults.standard.object(forKey: "dialogMode") as? Bool ?? true
         webMode = UserDefaults.standard.object(forKey: "webMode") as? Bool ?? true
         knowledge = KnowledgeChoice(libraries: UserDefaults.standard.array(forKey: "quickChatKnowledge") as? [Int] ?? [])
-        history = VoiceHistory.load(from: FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/LLMBar/voice-chats.json"))
+        let hf = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/LLMBar/voice-chats.json")
+        var loaded = VoiceHistory.load(from: hf)
+        if loaded.syncShared(mirrorMissing: true) { loaded.save(to: hf) }
+        history = loaded
         keepOnTop = UserDefaults.standard.object(forKey: "keepOnTop") as? Bool ?? false
         localeID = UserDefaults.standard.string(forKey: "voiceLocale") ?? ""
         super.init()
@@ -345,10 +348,17 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     func saveCurrent() {
         history.upsert(id: currentChat, turns: stored())
         history.save(to: historyFile)
+        if let c = history.chat(currentChat) { VoiceHistory.mirror(c) }
+    }
+
+    /// Pulls any chats created or continued in CLI / Editor into Voice's list.
+    func refreshSharedHistory() {
+        if history.syncShared() { history.save(to: historyFile) }
     }
 
     /// Opens a saved conversation in place of the one on screen.
     func open(_ id: UUID) {
+        refreshSharedHistory()
         guard let c = history.chat(id) else { return }
         stopEverything()
         saveCurrent()
@@ -361,9 +371,11 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     func rename(_ id: UUID, to title: String) {
         history.rename(id, to: title)
         history.save(to: historyFile)
+        if let c = history.chat(id) { VoiceHistory.mirror(c) }
     }
 
     func delete(_ id: UUID) {
+        if let c = history.chat(id) { VoiceHistory.removeShared(c) }
         history.delete(id)
         history.save(to: historyFile)
         if id == currentChat {                          // the open one: an empty conversation takes its place

@@ -60,10 +60,17 @@ struct SearchHit: Decodable, Identifiable, Hashable {
     var id: String { "\(path):\(line)" }
 }
 struct SearchResponse: Decodable { let hits: [SearchHit] }
-struct EngineInfo: Decodable {
+struct EngineProgress: Decodable, Equatable {
+    let phase: String?
+    let done: Int
+    let total: Int
+}
+struct EngineInfo: Decodable, Equatable {
     let model: String?, state: String?, context: Int?, vision: Bool?, vision_capable: Bool?
     let efforts: [String]?, thinking_supported: Bool?
+    let progress: EngineProgress?, busy: Bool?
 }
+struct EngineStatusResponse: Decodable { let engine: EngineInfo? }
 struct GitHubStatus: Decodable {
     let installed: Bool, authenticated: Bool
     let user: String?, repo: String?, remote: String?

@@ -36,7 +36,7 @@ struct QuestionInfo: Codable, Equatable {
 }
 
 struct ChatItem: Identifiable, Codable, Equatable {
-    enum Kind: String, Codable { case user, assistant, activity, approval, question, error, image }
+    enum Kind: String, Codable { case user, assistant, activity, approval, question, error, image, modelSwitch }
     var id = UUID()
     var kind: Kind
     var text = ""
@@ -58,12 +58,16 @@ struct ChatSession: Identifiable, Codable {
     var items: [ChatItem] = []
     var knowledge: [Int] = []             // library ids this chat searches (empty: Knowledge off)
     var knowledgeChat = false             // files attached to this chat alone are in the knowledge index
+    var lastModel: String?                // last model used in this chat, so switches leave a divider
+    var sessionID: String?                // shared CLI session id when imported from LLMBar/sessions
+
+    var sharedID: String { sessionID ?? id.uuidString }
 
     init() {}
 
-    enum CodingKeys: String, CodingKey { case id, title, updated, items, knowledge, knowledgeChat }
+    enum CodingKeys: String, CodingKey { case id, title, updated, items, knowledge, knowledgeChat, lastModel, sessionID }
 
-    /// The Knowledge fields are optional on disk: chats saved before them (and by `llm chat`) still open.
+    /// The Knowledge / model / shared-session fields are optional on disk: chats saved before them still open.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
@@ -72,6 +76,8 @@ struct ChatSession: Identifiable, Codable {
         items = try c.decode([ChatItem].self, forKey: .items)
         knowledge = try c.decodeIfPresent([Int].self, forKey: .knowledge) ?? []
         knowledgeChat = try c.decodeIfPresent(Bool.self, forKey: .knowledgeChat) ?? false
+        lastModel = try c.decodeIfPresent(String.self, forKey: .lastModel)
+        sessionID = try c.decodeIfPresent(String.self, forKey: .sessionID)
     }
 
     var knowledgeChoice: KnowledgeChoice {
@@ -85,7 +91,12 @@ final class ChatStore: ObservableObject {
     @Published var sessions: [ChatSession] = []
     @Published var currentID: UUID?
     @Published var busy = false
+    @Published var elapsedSec = 0
+    @Published var activeTool: String?
+    @Published var lastActivityKind: String?
     private var runStartIndex = 0         // where the active run's items begin, for `planPhase` below
+    private var runStartedAt: Date?
+    private var statusTask: Task<Void, Never>?
     @Published var think = false
     @Published var effort: String?        // nil = the model's own default level
     @Published var mode: AgentMode {
@@ -96,19 +107,33 @@ final class ChatStore: ObservableObject {
     private var runID: String?
     private var task: Task<Void, Never>?
     private var file: URL?
+    private var rootPath = ""
     private unowned let ws: Workspace
 
     init(ws: Workspace) {
         self.ws = ws
-        mode = AgentMode(rawValue: UserDefaults.standard.string(forKey: "agentMode") ?? "") ?? .manual
+        mode = AgentMode.fromSaved(UserDefaults.standard.string(forKey: "agentMode"))
     }
 
     var current: ChatSession? { sessions.first { $0.id == currentID } }
     var items: [ChatItem] { current?.items ?? [] }
 
-    // MARK: persistence (one JSON file per project)
+    // MARK: persistence (per-project editor JSON + shared LLMBar/sessions/*.jsonl with CLI)
+
+    private static var sharedSessionsDir: URL {
+        if let env = ProcessInfo.processInfo.environment["LLM_SESSIONS_DIR"], !env.isEmpty {
+            return URL(fileURLWithPath: env, isDirectory: true)
+        }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("LLMBar/sessions", isDirectory: true)
+    }
+
+    private func sharedURL(for s: ChatSession) -> URL {
+        Self.sharedSessionsDir.appendingPathComponent("\(s.sharedID).jsonl")
+    }
 
     func load(root: String) {
+        rootPath = URL(fileURLWithPath: root).resolvingSymlinksInPath().path
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("LLMBar/editor-chats", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -117,22 +142,216 @@ final class ChatStore: ObservableObject {
         if let f = file, let data = try? Data(contentsOf: f),
            let s = try? JSONDecoder().decode([ChatSession].self, from: data) { sessions = s }
         else { sessions = [] }
+        syncFromShared(mirrorMissing: true)
         currentID = sessions.first?.id
         if sessions.isEmpty { newChat() }
     }
 
-    private func save() {
+    private func save(mirrorCurrent: Bool = true) {
         guard let f = file else { return }
         lastSave = Date()
         let keep = sessions.sorted { $0.updated > $1.updated }.prefix(40)
         try? JSONEncoder().encode(Array(keep)).write(to: f, options: .atomic)
+        if mirrorCurrent, let c = current { mirrorToShared(c) }
+    }
+
+    /// Plain user/assistant turns of a session, in the shared CLI JSONL message format.
+    private static func plainMessages(of items: [ChatItem]) -> [[String: Any]] {
+        items.compactMap { item -> [String: Any]? in
+            switch item.kind {
+            case .user:
+                return item.text.isEmpty ? nil : ["role": "user", "content": item.text]
+            case .assistant:
+                guard !item.text.isEmpty else { return nil }
+                var m: [String: Any] = ["role": "assistant", "content": item.text]
+                if !item.reasoning.isEmpty { m["reasoning_content"] = item.reasoning }
+                return m
+            default:
+                return nil
+            }
+        }
+    }
+
+    /// Deterministic UUID for a CLI-created session id (e.g. "20261202-112000-a1b2c3").
+    private static func uuidForSharedID(_ sid: String) -> UUID {
+        if let u = UUID(uuidString: sid) { return u }
+        var bytes = [UInt8](repeating: 0, count: 16)
+        let utf8 = Array(sid.utf8)
+        for (i, b) in utf8.enumerated() { bytes[i % 16] ^= b &+ UInt8(i & 0xFF) }
+        bytes[6] = (bytes[6] & 0x0F) | 0x40
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                           bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
+    }
+
+    private struct SharedRecord {
+        let id: String
+        let title: String
+        let project: String?
+        let updated: Date
+        let messages: [(role: String, text: String, reasoning: String)]
+    }
+
+    private static func parseSharedFile(_ url: URL) -> SharedRecord? {
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        var header: [String: Any]?
+        var msgs: [[String: Any]] = []
+        for line in raw.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard let data = line.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
+            if header == nil {
+                guard obj["chat"] is String else { return nil }
+                header = obj
+            } else if let m = obj["m"] as? [String: Any] {
+                msgs.append(m)
+            } else if let r = obj["reset"] as? [[String: Any]] {
+                msgs = r
+            } else if let t = obj["title"] as? String {
+                header?["title"] = t
+            } else if let p = obj["project"] as? String {
+                header?["project"] = p
+            }
+        }
+        guard let h = header, let cid = h["chat"] as? String else { return nil }
+        let title = (h["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "New chat"
+        let project = h["project"] as? String
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date) ?? Date()
+        var plain: [(String, String, String)] = []
+        for m in msgs {
+            guard let role = m["role"] as? String, role == "user" || role == "assistant" else { continue }
+            let text: String
+            if let s = m["content"] as? String {
+                text = s
+            } else if let parts = m["content"] as? [[String: Any]] {
+                text = parts.compactMap { ($0["type"] as? String) == "text" ? ($0["text"] as? String) : nil }.joined(separator: " ")
+            } else { continue }
+            if text.isEmpty { continue }
+            let reasoning = (m["reasoning_content"] as? String) ?? ""
+            plain.append((role, text, reasoning))
+        }
+        return SharedRecord(id: cid, title: title, project: project, updated: mtime, messages: plain)
+    }
+
+    private static func appendJSONL(_ objs: [[String: Any]], to url: URL) {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var out = ""
+        for o in objs {
+            if let d = try? JSONSerialization.data(withJSONObject: o),
+               let s = String(data: d, encoding: .utf8) { out += s + "\n" }
+        }
+        guard !out.isEmpty, let data = out.data(using: .utf8) else { return }
+        if FileManager.default.fileExists(atPath: url.path),
+           let fh = try? FileHandle(forWritingTo: url) {
+            defer { try? fh.close() }
+            _ = try? fh.seekToEnd()
+            try? fh.write(contentsOf: data)
+        } else {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    /// Writes `session` to `LLMBar/sessions/<sharedID>.jsonl` so CLI (`llm -c` / `llm chats`) can continue it.
+    private func mirrorToShared(_ session: ChatSession, preserveMtime: Bool = false) {
+        let msgs = Self.plainMessages(of: session.items)
+        guard !msgs.isEmpty else { return }
+        let url = sharedURL(for: session)
+        let projectVal: Any = rootPath.isEmpty ? NSNull() : rootPath
+        if let existing = Self.parseSharedFile(url) {
+            var lines: [[String: Any]] = []
+            if !rootPath.isEmpty, existing.project == nil { lines.append(["project": rootPath]) }
+            if !session.title.isEmpty, session.title != "New chat", existing.title != session.title {
+                lines.append(["title": session.title])
+            }
+            let samePrefix = msgs.count >= existing.messages.count && zip(existing.messages, msgs).allSatisfy { e, m in
+                e.role == (m["role"] as? String) && e.text == (m["content"] as? String)
+            }
+            if samePrefix {
+                for m in msgs.dropFirst(existing.messages.count) { lines.append(["m": m]) }
+            } else if msgs.count != existing.messages.count || !samePrefix {
+                lines.append(["reset": msgs])
+            }
+            if !lines.isEmpty { Self.appendJSONL(lines, to: url) }
+        } else {
+            var lines: [[String: Any]] = [[
+                "chat": session.sharedID,
+                "created": session.updated.timeIntervalSince1970,
+                "project": projectVal,
+                "title": session.title
+            ]]
+            for m in msgs { lines.append(["m": m]) }
+            Self.appendJSONL(lines, to: url)
+            if preserveMtime {
+                try? FileManager.default.setAttributes([.modificationDate: session.updated], ofItemAtPath: url.path)
+            }
+        }
+    }
+
+    /// Pulls chats created or continued in CLI (`LLMBar/sessions/*.jsonl`) into this project's chat list.
+    func syncFromShared(mirrorMissing: Bool = false) {
+        guard !busy, !rootPath.isEmpty else { return }
+        let dir = Self.sharedSessionsDir
+        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil))?
+            .filter { $0.pathExtension == "jsonl" } ?? []
+        var changed = false
+        var knownIDs = Set<String>()
+        for url in files {
+            guard let rec = Self.parseSharedFile(url), !rec.messages.isEmpty else { continue }
+            knownIDs.insert(rec.id)
+            if let idx = sessions.firstIndex(where: { $0.sharedID == rec.id }) {
+                let curPlain = Self.plainMessages(of: sessions[idx].items)
+                if rec.messages.count > curPlain.count {
+                    let samePrefix = zip(curPlain, rec.messages).allSatisfy { c, r in
+                        (c["role"] as? String) == r.role && (c["content"] as? String) == r.text
+                    }
+                    if samePrefix {
+                        for m in rec.messages.dropFirst(curPlain.count) {
+                            let kind: ChatItem.Kind = m.role == "user" ? .user : .assistant
+                            sessions[idx].items.append(ChatItem(kind: kind, text: m.text, reasoning: m.reasoning))
+                        }
+                        sessions[idx].updated = max(sessions[idx].updated, rec.updated)
+                        changed = true
+                    }
+                }
+                if rec.updated > sessions[idx].updated.addingTimeInterval(0.5), rec.title != sessions[idx].title {
+                    sessions[idx].title = rec.title
+                    sessions[idx].updated = rec.updated
+                    changed = true
+                }
+                if rec.project == nil {
+                    Self.appendJSONL([["project": rootPath]], to: url)
+                }
+            } else if let proj = rec.project {
+                let resolved = URL(fileURLWithPath: proj).resolvingSymlinksInPath().path
+                if resolved == rootPath {
+                    var s = ChatSession()
+                    s.id = Self.uuidForSharedID(rec.id)
+                    s.sessionID = rec.id
+                    s.title = rec.title
+                    s.updated = rec.updated
+                    s.items = rec.messages.map { ChatItem(kind: $0.role == "user" ? .user : .assistant,
+                                                          text: $0.text, reasoning: $0.reasoning) }
+                    sessions.append(s)
+                    changed = true
+                }
+            }
+        }
+        if mirrorMissing {
+            for s in sessions where !knownIDs.contains(s.sharedID) && !Self.plainMessages(of: s.items).isEmpty {
+                mirrorToShared(s, preserveMtime: true)
+            }
+        }
+        if changed {
+            sessions.sort { $0.updated > $1.updated }
+            save(mirrorCurrent: false)
+        }
     }
 
     private var lastSave = Date.distantPast
     /// Persist at most once a second while a reply streams in, so a crash mid-generation keeps the request
     /// and the partial answer on disk (the unfinished reply can be asked again next launch).
+    /// Mirroring to the shared CLI JSONL waits for turn completion so streaming does not spam reset lines.
     private func saveThrottled() {
-        if Date().timeIntervalSince(lastSave) > 1.0 { save() }
+        if Date().timeIntervalSince(lastSave) > 1.0 { save(mirrorCurrent: false) }
     }
 
     func newChat() {
@@ -143,19 +362,23 @@ final class ChatStore: ObservableObject {
     }
 
     func delete(_ id: UUID) {
-        if sessions.first(where: { $0.id == id })?.knowledgeChat == true {
-            Task { await KnowledgeStore.shared.forgetChat(id.uuidString) }   // its own documents leave the index
+        if let target = sessions.first(where: { $0.id == id }) {
+            if target.knowledgeChat {
+                Task { await KnowledgeStore.shared.forgetChat(id.uuidString) }   // its own documents leave the index
+            }
+            try? FileManager.default.removeItem(at: sharedURL(for: target))
         }
         sessions.removeAll { $0.id == id }
         if currentID == id { currentID = sessions.first?.id; if currentID == nil { newChat() } }
-        save()
+        save(mirrorCurrent: false)
     }
 
     func rename(_ id: UUID, to title: String) {
         let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, let i = sessions.firstIndex(where: { $0.id == id }) else { return }
         sessions[i].title = String(t.prefix(80))
-        save()
+        save(mirrorCurrent: false)
+        mirrorToShared(sessions[i])
     }
 
     /// Asks for a new name (a small dialog, like the new-branch one).
@@ -272,6 +495,94 @@ final class ChatStore: ObservableObject {
         }
     }
 
+    // MARK: model switch divider & live run status
+
+    /// Appends a subtle "Switched to <model>" divider in the active chat when the model changes mid-conversation.
+    func recordModelSwitch(to model: String) {
+        let name = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, let cur = current else { return }
+        let hasConversation = cur.items.contains { $0.kind == .user || $0.kind == .assistant }
+        guard hasConversation else {
+            if cur.lastModel != name, let i = sessions.firstIndex(where: { $0.id == currentID }) {
+                sessions[i].lastModel = name
+            }
+            return
+        }
+        guard cur.lastModel != name else { return }
+        mutate { s in
+            if s.items.last?.kind == .modelSwitch {
+                s.items[s.items.count - 1].text = name
+            } else {
+                s.items.append(ChatItem(kind: .modelSwitch, text: name))
+            }
+            s.lastModel = name
+        }
+        save(mirrorCurrent: false)
+    }
+
+    private func startStatusPolling() {
+        statusTask?.cancel()
+        runStartedAt = Date()
+        elapsedSec = 0
+        activeTool = nil
+        lastActivityKind = nil
+        statusTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, !Task.isCancelled else { return }
+                if let start = self.runStartedAt {
+                    self.elapsedSec = max(0, Int(Date().timeIntervalSince(start)))
+                }
+                if let resp: EngineStatusResponse = try? await self.ws.backend.get("/api/engine") {
+                    if let eng = resp.engine { self.ws.engine = eng }
+                }
+            }
+        }
+    }
+
+    private func stopStatusPolling() {
+        statusTask?.cancel()
+        statusTask = nil
+        runStartedAt = nil
+        activeTool = nil
+        lastActivityKind = nil
+    }
+
+    /// What the model/agent is doing right now — shown next to the spinner so a long prefill or tool call
+    /// is visibly alive rather than a silent spinning wheel.
+    var liveStatus: (text: String, fraction: Double?) {
+        if let engBusy = ws.engineBusy { return (engBusy, nil) }
+        if let last = current?.items.last {
+            if last.kind == .approval, last.resolved == nil {
+                return (L("Waiting for your approval…", "Жду подтверждения…"), nil)
+            }
+            if last.kind == .question, last.resolved == nil {
+                return (L("Waiting for your answer…", "Жду вашего ответа…"), nil)
+            }
+        }
+        if let p = ws.engine?.progress, p.total > 0 {
+            let pct = min(100, p.done * 100 / p.total)
+            let frac = min(1.0, max(0.0, Double(p.done) / Double(p.total)))
+            return (L("Reading prompt \(pct)% · \(p.done)/\(p.total) tok",
+                      "Читаю промпт \(pct)% · \(p.done)/\(p.total) ток"), frac)
+        }
+        if ws.engine?.state == "sleeping" {
+            return (L("Waking model…", "Пробуждаю модель…"), nil)
+        }
+        if let tool = activeTool {
+            switch tool {
+            case "web": return (L("Searching the web…", "Ищу в интернете…"), nil)
+            case "image": return (L("Generating image…", "Генерирую изображение…"), nil)
+            default: return (L("Running \(tool)…", "Выполняю \(tool)…"), nil)
+            }
+        }
+        switch lastActivityKind {
+        case "reasoning": return (L("Thinking…", "Думаю…"), nil)
+        case "delta": return (L("Generating…", "Генерирую…"), nil)
+        default: return (L("Waiting for model…", "Ожидание модели…"), nil)
+        }
+    }
+
     // MARK: sending
 
     func send(_ text: String) {
@@ -288,8 +599,20 @@ final class ChatStore: ObservableObject {
         if let f = ws.active, f.dirty, attached.contains(f.path) { ws.save() }
         ws.attachments = []; ws.inline = []; ws.pictures = []
         let names = attached + inline.map(\.name) + pictures.map { "🖼 " + $0.name }
+        let activeModel = ws.engine?.model
         mutate { s in
             if s.items.isEmpty { s.title = String(prompt.prefix(48)) }
+            if let m = activeModel, !m.isEmpty {
+                let hasConversation = s.items.contains { $0.kind == .user || $0.kind == .assistant }
+                if let prev = s.lastModel, prev != m, hasConversation {
+                    if s.items.last?.kind == .modelSwitch {
+                        s.items[s.items.count - 1].text = m
+                    } else {
+                        s.items.append(ChatItem(kind: .modelSwitch, text: m))
+                    }
+                }
+                s.lastModel = m
+            }
             s.items.append(ChatItem(kind: .user, text: prompt, attached: names))
         }
         save()                        // persist the request before generation starts (survives a crash)
@@ -298,12 +621,13 @@ final class ChatStore: ObservableObject {
         let active: [String: Any]? = ws.active.map { ["file": $0.path, "line": ws.cursor.0] }
         runStartIndex = current?.items.count ?? 0
         busy = true
+        startStatusPolling()
         task = Task { await self.run(history: history, attached: attached, inline: inline, pictures: pictures, active: active) }
     }
 
     private func run(history: [[String: String]], attached: [String], inline: [InlineFile], pictures: [Picture],
                      active: [String: Any]? = nil) async {
-        defer { busy = false; runID = nil; ws.preview.driven = false; save() }
+        defer { busy = false; stopStatusPolling(); runID = nil; ws.preview.driven = false; save() }
         // nil unless this chat ticked libraries or has files of its own: then the request is what it always was
         let knowledge = currentID.flatMap { id in current?.knowledgeChoice.requestField(chatID: id.uuidString) }
         do {
@@ -355,6 +679,7 @@ final class ChatStore: ObservableObject {
         save()
         runStartIndex = current?.items.count ?? 0
         busy = true
+        startStatusPolling()
         let history = plainHistory()
         task = Task { await self.run(history: history, attached: [], inline: [], pictures: [], active: nil) }
     }
@@ -398,12 +723,15 @@ final class ChatStore: ObservableObject {
             switch ev {
             case .run(let id): runID = id
             case .delta(let t):
+                activeTool = nil; lastActivityKind = "delta"
                 if !lastIs(.assistant) { s.items.append(ChatItem(kind: .assistant)) }
                 s.items[s.items.count - 1].text += t
             case .reasoning(let t):
+                activeTool = nil; lastActivityKind = "reasoning"
                 if !lastIs(.assistant) { s.items.append(ChatItem(kind: .assistant)) }
                 s.items[s.items.count - 1].reasoning += t
             case .tool(let id, let name, let category, let args):
+                activeTool = name; lastActivityKind = "tool"
                 if !lastIs(.activity) { s.items.append(ChatItem(kind: .activity)) }
                 let n = s.items.count - 1
                 s.items[n].counts.add(category: category)
@@ -415,26 +743,33 @@ final class ChatStore: ObservableObject {
                                             imageState: ImageCardState(callID: id, prompt: prompt)))
                 }
             case .imageProgress(let id, let text):
+                activeTool = "image"; lastActivityKind = "image"
                 if !applyImage(ev) {
                     s.items.append(ChatItem(kind: .image, imageState: ImageCardState(callID: id, stage: text)))
                 }
             case .image(let id, let path, let prompt):
+                activeTool = nil; lastActivityKind = nil
                 if !applyImage(ev) {
                     var state = ImageCardState(callID: id, prompt: prompt)
                     _ = state.apply(ev)
                     s.items.append(ChatItem(kind: .image, text: prompt, imagePath: path, imageState: state))
                 }
             case .approval(let id, let kind, let path, let old, let new, let command, let dangerous):
+                activeTool = nil; lastActivityKind = nil
                 s.items.append(ChatItem(kind: .approval, approval: ApprovalInfo(id: id, kind: kind, path: path, old: old,
                                                                                 new: new, command: command, dangerous: dangerous)))
             case .question(let id, let q, let options):
+                activeTool = nil; lastActivityKind = nil
                 s.items.append(ChatItem(kind: .question, question: QuestionInfo(id: id, question: q, options: options)))
             case .toolResult(_, let name, let ok, let summary):
+                activeTool = nil; lastActivityKind = nil
                 if name == "generate_image", !ok {
                     _ = applyImage(ev)
                 }
                 if !ok, !lastIs(.error) { s.items.append(ChatItem(kind: .error, text: summary)) }
             case .webProgress(_, let stage, let detail, let read, let found, let state):
+                activeTool = stage == "done" ? nil : "web"
+                lastActivityKind = stage == "done" ? nil : "web"
                 // the activity row says, live, that the web is being searched and what for; the steps keep the trail
                 if !lastIs(.activity) { s.items.append(ChatItem(kind: .activity)) }
                 let n = s.items.count - 1
@@ -447,7 +782,9 @@ final class ChatStore: ObservableObject {
                                         text: "Knowledge: \(sources.count) source\(sources.count == 1 ? "" : "s")",
                                         steps: sources))
             case .done, .browserRequest: break
-            case .error(let m): s.items.append(ChatItem(kind: .error, text: m))
+            case .error(let m):
+                activeTool = nil; lastActivityKind = nil
+                s.items.append(ChatItem(kind: .error, text: m))
             }
         }
         saveThrottled()               // keep the partial answer on disk as it streams in
@@ -565,7 +902,7 @@ struct ChatModuleView: View {
                     LazyVStack(alignment: .leading, spacing: 10) {
                         if store.items.isEmpty { EmptyChat() }
                         ForEach(store.items) { item in ChatItemView(item: item, ws: ws, store: store).id(item.id) }
-                        if store.busy { ProgressView().controlSize(.small).padding(.leading, 4) }
+                        if store.busy { LiveStatusRow(ws: ws, store: store) }
                         Color.clear.frame(height: 1).id("end")
                     }.padding(12)
                 }
@@ -645,7 +982,98 @@ struct ChatItemView: View {
             Label(item.text, systemImage: "exclamationmark.triangle").foregroundColor(.red).font(.callout)
         case .image:
             GeneratedImage(item: item, ws: ws)
+        case .modelSwitch:
+            ModelSwitchDivider(model: item.text)
         }
+    }
+}
+
+/// Live activity row shown while the assistant is working: prefill percentage + bar, thinking, tool name,
+/// generating, or waiting for approval — plus elapsed time so it is always clear the model is alive.
+private struct LiveStatusRow: View {
+    @ObservedObject var ws: Workspace
+    @ObservedObject var store: ChatStore
+
+    private var elapsedText: String? {
+        let s = store.elapsedSec
+        guard s > 0 else { return nil }
+        if s < 60 { return L("\(s)s", "\(s)с") }
+        return L("\(s / 60)m \(String(format: "%02d", s % 60))s", "\(s / 60)м \(String(format: "%02d", s % 60))с")
+    }
+
+    var body: some View {
+        let st = store.liveStatus
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 7) {
+                ProgressView().controlSize(.small)
+                Text(st.text)
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .foregroundColor(st.fraction != nil ? Palette.accent : .secondary)
+                    .lineLimit(1)
+                if let t = elapsedText {
+                    Text("· \(t)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(.secondary.opacity(0.75))
+                        .monospacedDigit()
+                }
+            }
+            if let frac = st.fraction {
+                ProgressView(value: frac)
+                    .progressViewStyle(.linear)
+                    .tint(Palette.accent)
+                    .frame(maxWidth: 260)
+                    .padding(.leading, 22)
+            }
+        }
+        .padding(.leading, 4)
+        .padding(.vertical, 2)
+    }
+}
+
+/// Subtle wavy divider inserted in the chat transcript when the active model changes:
+/// ~~~~~~~~~~~~~~~~~~~~~~~~ Switched to <model> ~~~~~~~~~~~~~~~~~~~~~~~~
+private struct ModelSwitchDivider: View {
+    let model: String
+    var body: some View {
+        HStack(spacing: 10) {
+            WavyLine()
+                .stroke(Color.secondary.opacity(0.35), lineWidth: 1)
+                .frame(height: 6)
+            Text(L("Switched to \(model)", "Переключено на \(model)"))
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .fixedSize(horizontal: false, vertical: true)
+            WavyLine()
+                .stroke(Color.secondary.opacity(0.35), lineWidth: 1)
+                .frame(height: 6)
+        }
+        .padding(.vertical, 6)
+    }
+}
+
+private struct WavyLine: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        let midY = rect.midY
+        let amp: CGFloat = 1.6
+        let waveLen: CGFloat = 10
+        guard rect.width > 1 else { return p }
+        p.move(to: CGPoint(x: 0, y: midY))
+        var x: CGFloat = 0
+        while x < rect.width {
+            let next = min(x + waveLen, rect.width)
+            let mid = (x + next) / 2
+            let span = next - x
+            let k = span / waveLen
+            p.addQuadCurve(to: CGPoint(x: mid, y: midY),
+                           control: CGPoint(x: x + span * 0.25, y: midY - amp * k))
+            p.addQuadCurve(to: CGPoint(x: next, y: midY),
+                           control: CGPoint(x: x + span * 0.75, y: midY + amp * k))
+            x = next
+        }
+        return p
     }
 }
 
