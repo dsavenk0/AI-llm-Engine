@@ -53,9 +53,20 @@ class Project:
         """path:line: text for lines matching a regex (a plain substring when it is not a valid regex)."""
         return [f"{p}:{n}: {t}" for p, n, t in self.search_hits(pattern, rel, glob, limit)]
 
+    @staticmethod
+    def _glob_match(name, rel_path, glob):
+        import fnmatch
+        if not glob:
+            return True
+        if fnmatch.fnmatch(name, glob) or fnmatch.fnmatch(rel_path, glob):
+            return True
+        if glob.startswith("**/"):
+            sub = glob[3:]
+            return fnmatch.fnmatch(rel_path, sub) or fnmatch.fnmatch(name, sub)
+        return False
+
     def search_hits(self, pattern, rel=".", glob=None, limit=200):
         """[(path, line, text)] — structured, so a path that contains a colon is not cut in the wrong place."""
-        import fnmatch
         # a quantified group that itself holds a quantifier — (a+)+ , (.*)* , (\\w+\\s*)* — is the classic shape of
         # catastrophic backtracking, and the pattern usually comes from a model: such a pattern is searched for
         # literally instead of being able to hold this server's thread for minutes
@@ -67,28 +78,61 @@ class Project:
             rx = re.compile(re.escape(pattern))
         out = []
         deadline = time.time() + self.SEARCH_SECONDS
-        for d, dirs, files in os.walk(self.resolve(rel)):
+
+        def _scan_file(full):
+            if self.escapes(full):
+                return False
+            try:
+                if os.path.getsize(full) > MAX_FILE:
+                    return False
+                with open(full, encoding="utf-8") as fh:
+                    for n, line in enumerate(fh, 1):
+                        if rx.search(line[:4000]):          # a minified file's one huge line is not scanned whole
+                            out.append((self.rel(full), n, line.rstrip()[:200]))
+                            if len(out) >= limit:
+                                return True
+            except (UnicodeDecodeError, OSError):
+                return False
+            return False
+
+        target = self.resolve(rel)
+        if os.path.isfile(target):
+            _scan_file(target)
+            return out
+        for d, dirs, files in os.walk(target):
             dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and not x.startswith("."))
             for f in sorted(files):
                 if time.time() > deadline:
                     return out
-                if glob and not fnmatch.fnmatch(f, glob):
-                    continue
                 full = os.path.join(d, f)
-                if self.escapes(full):
+                if not self._glob_match(f, self.rel(full), glob):
                     continue
-                try:
-                    if os.path.getsize(full) > MAX_FILE:
-                        continue
-                    with open(full, encoding="utf-8") as fh:
-                        for n, line in enumerate(fh, 1):
-                            if rx.search(line[:4000]):          # a minified file's one huge line is not scanned whole
-                                out.append((self.rel(full), n, line.rstrip()[:200]))
-                                if len(out) >= limit:
-                                    return out
-                except (UnicodeDecodeError, OSError):
-                    continue
+                if _scan_file(full):
+                    return out
         return out
+
+    def find_by_name(self, name, limit=5):
+        """Find relative paths matching bare filename `name`, preferring source files over build/dist outputs."""
+        base = os.path.basename(str(name or "").strip())
+        if not base or base in (".", ".."):
+            return []
+        found = []
+        deadline = time.time() + 1.5
+        for d, dirs, files in os.walk(self.root):
+            dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and not x.startswith("."))
+            for f in files:
+                if time.time() > deadline:
+                    break
+                if f == base:
+                    full = os.path.join(d, f)
+                    if not self.escapes(full):
+                        found.append(self.rel(full))
+                        if len(found) >= 30:
+                            break
+            if time.time() > deadline or len(found) >= 30:
+                break
+        found.sort(key=lambda p: (1 if p.startswith(("build/", "dist/")) else 0, len(p), p))
+        return found[:limit]
 
     # ---- paths
     def resolve(self, rel, must_exist=True):

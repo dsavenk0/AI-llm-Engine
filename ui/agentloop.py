@@ -194,7 +194,10 @@ def system_prompt(project_name, extra="", web=False, mode="manual", browser=Fals
                        "instead of only describing what you plan to do.")
     base = ("You are an autonomous coding agent inside a code editor, working on the project "
             f"'{project_name}'. Explore with list_dir, search and read_file before you answer questions "
-            "about the code; do not guess file contents. When the request is ambiguous or a choice is the "
+            "about the code; do not guess file contents. Always pass full relative paths (e.g. `src/app.js`, "
+            "not bare filenames like `app.js`). Keep calling tools step by step until the task is actually "
+            "finished — never stop just to announce your next step, and never invent search or file results "
+            "without calling a tool. When the request is ambiguous or a choice is the "
             "user's, call ask_user with 2-4 options instead of assuming. Make the smallest correct edit with "
             f"edit_file ({action_rule}) "
             "Never claim you ran or changed something you did not. Answer concisely. Files the user attached are "
@@ -286,6 +289,7 @@ class Tools:
             self.mcp = _mcp.tools(self.mcp_servers, allow=lambda _what: True)
         self.vision = vision
         self.shots = []                           # screenshots taken in this step, for the model to look at
+        self._seen_paths = {}                     # basename -> rel path seen/edited in this run
         self.browser, self.browser_tools = None, {}
         if browser:
             from harness import browse as _browse
@@ -492,22 +496,54 @@ class Tools:
                 break
         return "\n".join(out) or "(empty)"
 
+    def _remember_path(self, full):
+        if os.path.isfile(full):
+            rel = self.P.rel(full)
+            self._seen_paths[os.path.basename(rel)] = rel
+
+    def _resolve_read_path(self, path):
+        """Resolve `path`; if a bare filename (e.g. `index.html`) was passed instead of its subfolder path,
+        auto-resolve it when a previously seen or unique source match exists."""
+        try:
+            full = self.P.resolve(path)
+            self._remember_path(full)
+            return full, path, None
+        except FileNotFoundError:
+            raw = str(path or "").strip()
+            if raw and "/" not in raw and "\\" not in raw:
+                seen = self._seen_paths.get(raw)
+                if seen:
+                    cand = self.P.resolve(seen, must_exist=False)
+                    if os.path.exists(cand):
+                        self._remember_path(cand)
+                        return cand, seen, f"[resolved '{raw}' -> '{seen}'; use '{seen}' in future calls]\n"
+                if hasattr(self.P, "find_by_name"):
+                    matches = self.P.find_by_name(raw, limit=5)
+                    preferred = [m for m in matches if not m.startswith(("build/", "dist/"))] or matches
+                    if len(preferred) == 1:
+                        found = preferred[0]
+                        cand = self.P.resolve(found)
+                        self._remember_path(cand)
+                        return cand, found, f"[resolved '{raw}' -> '{found}'; use '{found}' in future calls]\n"
+            raise
+
     def read_file(self, path, start=None, end=None, **_):
-        full = self.P.resolve(path)
+        full, _rel, note = self._resolve_read_path(path)
+        prefix = note or ""
         if os.path.isdir(full):
             raise IsADirectoryError(path)
         from harness.delegate import needs_recognition
         if needs_recognition(full):                    # a PDF, scan, image or audio file: recognise it to text
             from harness import perception
             src = perception.recognize([full])[0]
-            return src["text"] or ("[" + (src["note"] or "unreadable") + "]")
+            return prefix + (src["text"] or ("[" + (src["note"] or "unreadable") + "]"))
         with open(full, "rb") as f:
             raw = f.read(self.P.max_file + 1)
         if b"\x00" in raw[:8192]:
-            return "(binary file)"
+            return prefix + "(binary file)"
         lines = raw.decode("utf-8", errors="replace").splitlines()
         if not lines:
-            return "(empty file)"
+            return prefix + "(empty file)"
         def _parse_line_no(v, default):
             if v is None or v == "":
                 return default
@@ -533,12 +569,14 @@ class Tools:
         body = "\n".join(f"{i:5d}  {lines[i - 1]}" for i in range(s, e + 1)) or "(empty range)"
         if auto_capped:
             body += f"\n… [showing lines {s}–{e} of {len(lines)}; pass start/end to read another range]"
-        return body
+        return prefix + body
 
     def search(self, pattern, path=".", glob=None, **_):
-        hits = self.P.search_hits(pattern, path, glob, limit=200)
+        _, resolved_path, note = self._resolve_read_path(path or ".")
+        hits = self.P.search_hits(pattern, resolved_path, glob, limit=200)
+        prefix = note or ""
         if not hits:
-            return "(no matches)"
+            return prefix + "(no matches)"
         out, per_file, omitted = [], {}, {}
         for p, n, text in hits:
             seen = per_file.get(p, 0)
@@ -553,10 +591,11 @@ class Tools:
             out.append(f"… (+{cnt} more in {p}; narrow pattern or use read_file)")
         if len(hits) >= 200 or len(out) >= 80:
             out.append("… (search capped — refine pattern or path)")
-        return "\n".join(out)
+        return prefix + "\n".join(out)
 
     def edit_file(self, path, old, new, _call_id="", **_):
         full = self.P.resolve(path)
+        self._remember_path(full)
         try:
             with open(full, encoding="utf-8") as f:
                 text = f.read()
@@ -591,6 +630,7 @@ class Tools:
         if not self._approve(_call_id, "write", path=self.P.rel(full), old=old, new=content):
             return "the user rejected this write"
         self.P.write(path, content)
+        self._remember_path(full)
         return f"wrote {path} ({len(content.splitlines())} lines)" + edits.report(path, old, content, whole=True)
 
     def run_command(self, command, _call_id="", **_):
@@ -706,7 +746,15 @@ class Tools:
             from harness import guard
             msg = guard.explain(e, args.get("path", ""))
             if isinstance(e, FileNotFoundError) and args.get("path"):
-                parent = os.path.dirname(str(args["path"]).strip().rstrip("/")) or "."
+                raw_path = str(args["path"]).strip().rstrip("/")
+                if hasattr(self.P, "find_by_name"):
+                    try:
+                        matches = self.P.find_by_name(os.path.basename(raw_path), limit=5)
+                        if matches:
+                            msg += f" — did you mean: {', '.join(matches)}"
+                    except OSError:
+                        pass
+                parent = os.path.dirname(raw_path) or "."
                 try:
                     pfull = self.P.resolve(parent)
                     if os.path.isdir(pfull):
@@ -917,25 +965,39 @@ def _previous_answer(messages):
 _ACTION_INTENT_RE = re.compile(
     r"(?:перечитаю|прочитаю|обновлю|исправлю|отредактирую|изменю|запущу|выполню|проверю|начинаю|"
     r"внесу\s+изменения|создам\s+файл|удалю|вырежу|посмотрю\s+файл|открою\s+файл|"
-    r"\blet\s+me\s+(?:read|check|edit|update|fix|run|inspect|open|look\s+at)\b|"
-    r"\bi(?:'ll|\s+will)\s+(?:read|check|edit|update|fix|run|modify|write|create|remove|start)\b|"
-    r"\bnow\s+(?:let's|i'll|i\s+will)\b|\bstarting\s+the\s+(?:build|check|fix|edit)\b)",
+    r"я\s+(?:ищу|использую\s+поиск|продолжаю|проверю|прочитаю|найду|открою|изменю|начинаю)|"
+    r"следующий\s+шаг\s*:|далее\s+я|"
+    r"теперь\s+я\s+(?:прочитаю|найду|изменю|исправлю|проверю|открою|поищу)|"
+    r"мне\s+нужно\s+(?:проверить|прочитать|найти|изменить|открыть|изучить|посмотреть)|"
+    r"\blet\s+me\s+(?:read|check|edit|update|fix|run|inspect|open|look|search|find|list)\b|"
+    r"\bi(?:'ll|\s+will)\s+(?:now\s+)?(?:read|check|edit|update|fix|run|modify|write|create|remove|start|search|find|list|inspect|open|look|continue|proceed)\b|"
+    r"\bi(?:'m|\s+am)\s+(?:now\s+)?(?:reading|checking|editing|updating|searching|looking|modifying|starting)\b|"
+    r"\bi\s+need\s+to\s+(?:read|check|edit|update|fix|run|search|find|list|inspect|open|confirm|locate|modify)\b|"
+    r"\bnext\s+(?:step|goal)\s*:|\bnow\s+(?:let's|i'll|i\s+will|i\s+am)\b|"
+    r"\bstarting\s+the\s+(?:build|check|fix|edit|search)\b)",
     re.IGNORECASE,
 )
 
 
 def _looks_like_unexecuted_action(text):
     """True when the model narrated that it is about to read/edit/run something and hit EOS without
-    emitting a tool_call (e.g. 'Перечитаю скрипт:' or 'Обновлю функцию поиска модуля:')."""
+    emitting a tool_call (e.g. 'Перечитаю скрипт:' or '**Следующий шаг:** Поиск JS-обработчика...')."""
     t = (text or "").strip()
     if not t:
         return False
-    # Never nudge a reply that already contains a fenced code block (the user may have asked for a snippet).
+    # Check the trailing narrative after any closed code block; never nudge an unclosed code fence.
     if "```" in t:
-        return False
-    if t.endswith(":") and len(t) <= 1200:
+        parts = t.split("```")
+        if len(parts) % 2 == 0:
+            return False
+        t = parts[-1].strip()
+        if not t:
+            return False
+    tail = t[-600:]
+    clean = tail.rstrip("*_` \n\t")
+    if clean.endswith((":", "...", "…")) and len(tail) <= 600:
         return True
-    if len(t) <= 600 and _ACTION_INTENT_RE.search(t):
+    if _ACTION_INTENT_RE.search(tail):
         return True
     return False
 
@@ -1093,7 +1155,8 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
     plan_asked = False        # Plan mode asks for approval exactly once per run, right after the plan itself
     just_approved_plan = False
     nudges = 0
-    MAX_NUDGES = 2
+    MAX_NUDGES = 4
+    read_only_streak = 0
     from harness import guard as loopguard   # (`guard` below: the echo check)
     recent, fails = [], loopguard.Failures()   # the same call again and again; the same tool failing on one target
     limit, step = MAX_STEPS, -1
@@ -1199,7 +1262,7 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
                 just_approved_plan = False
                 convo.append(msg)
                 convo.append({"role": "user",
-                              "content": "Execute the action now: call the appropriate tool (read_file, edit_file, write_file, or run) directly in this turn instead of describing it."})
+                              "content": "Do not narrate next steps or invent tool output. Call the next tool (search, read_file, edit_file, write_file, or run) right now to continue automatically."})
                 continue
             convo.append(msg)
             return True
@@ -1216,7 +1279,8 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
                 args = {}
             if not isinstance(args, dict):
                 args = {}
-            shown_args = {k: _short(str(v), 120) for k, v in args.items() if k not in ("content", "old", "new")}
+            shown_args = {k: _short(str(v), 1200 if k == "command" else 120)
+                          for k, v in args.items() if k not in ("content", "old", "new")}
             if name == "edit_file":
                 old_n = len(str(args.get("old") or "").splitlines())
                 new_n = len(str(args.get("new") or "").splitlines())
@@ -1240,7 +1304,8 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
             streak = fails.record(name, args, failed)
             if streak >= loopguard.STOP_FAILS:
                 emit({"type": "tool_result", "id": c["id"], "name": name, "ok": False,
-                      "summary": _short(result.split("\n", 1)[0], 160)})
+                      "summary": _short(result.split("\n", 1)[0], 160),
+                      "output": _short(result, 4000)})
                 convo.append({"role": "tool", "tool_call_id": c["id"], "content": result})
                 for rest in msg["tool_calls"][msg["tool_calls"].index(c) + 1:]:
                     convo.append({"role": "tool", "tool_call_id": rest["id"], "content": "not run: the turn was stopped"})
@@ -1251,7 +1316,8 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
             if streak >= loopguard.WARN_FAILS:
                 result += loopguard.Failures.note(name, fails.key[1], streak)
             emit({"type": "tool_result", "id": c["id"], "name": name, "ok": not result.startswith("error:"),
-                  "summary": _short(result.split("\n", 1)[0], 160)})
+                  "summary": _short(result.split("\n", 1)[0], 160),
+                  "output": _short(result, 4000)})
             if tools.mode == "plan" and not plan_asked and step >= 7:
                 result += ("\n\n[You have explored enough — stop calling exploration tools and present your concise "
                            "numbered plan now so the user can approve it and editing can begin.]")
@@ -1260,6 +1326,17 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
                 limit = max(limit, MAX_STEPS_BROWSER)
             if run.cancelled:
                 return True
+        step_tools = [c["function"]["name"] for c in msg["tool_calls"]]
+        if any(t in ("edit_file", "write_file", "run") for t in step_tools):
+            read_only_streak = 0
+        elif step_tools and all(t in ("list_dir", "search", "read_file") for t in step_tools):
+            read_only_streak += 1
+            if tools.mode != "plan" and read_only_streak in (10, 16) and convo and convo[-1].get("role") == "tool":
+                convo[-1]["content"] += (
+                    f"\n\n[You have spent {read_only_streak} steps exploring without making edits. Stop re-scanning "
+                    f"files you already saw and apply your first concrete edit with edit_file/write_file now, or explain "
+                    f"briefly what is blocking you.]"
+                )
         if tools.shots:
             _show_shots(convo, tools.shots)
             tools.shots = []

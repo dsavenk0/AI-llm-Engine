@@ -19,10 +19,14 @@ All notable changes to AI-llm-Engine. Dates are 2026. Russian version: [CHANGELO
 - **In-chat RAM limit expansion:** when a prompt hits the memory guard, the assistant asks directly in chat to raise
   the limit, updates the live engine cap (`POST /v1/memory/limit`) without restarting the model (and saves it to
   `.llm/config.json`), and automatically retries the step.
-- **Queued & forced messages while busy, Copy/Reply actions & context menus, and floating scroll-to-bottom button:**
-  queue follow-up messages (`Queue`, or Enter while busy) or interrupt and send immediately (`Now` ⚡), persistent
-  *Effort* toggle with larger hit targets, one-click Copy/Reply buttons + right-click context menus (`Copy` / `Reply` /
-  `Put in input`) on chat messages and errors, and a floating `↓` button when scrolled up.
+- **Queued & forced messages while busy, quick-reply arrow shortcuts, Copy/Reply actions & context menus, collapsible trace trees, `Bash` IN/OUT cards, and floating scroll-to-bottom button:**
+  queue follow-up messages (`Queue`, or Enter while busy) or interrupt and send immediately (`Now` ⚡); click
+  contextual quick-reply pills (`Continue →`, `Summarize progress →`, `Try another approach →`) when paused or
+  stopped after max steps; persistent *Effort* toggle with larger hit targets; one-click Copy/Reply buttons +
+  right-click context menus (`Copy` / `Reply` / `Put in input`) on chat messages and errors; long multi-step
+  exploration/reasoning runs grouped into one collapsible tree (`AgentTraceGroup`); expandable `Bash` `IN` / `OUT` cards
+  (plus clickable `OUT` previews on other tools) showing actual commands and stdout/stderr; and a floating `↓` button
+  when scrolled up.
 - **File menu like VS Code's** in the code editor: New Text File (⌘N, an `untitled.txt` in the project), New File…
   (⌃⌥⌘N, any path, folders made), Open… (⌘O: a file — inside the project it opens in a tab, outside its folder
   becomes the project), Open Recent, Save As… (⇧⌘S) and Revert File. New Chat moves to ⌥⌘N. A new file never
@@ -75,14 +79,18 @@ All notable changes to AI-llm-Engine. Dates are 2026. Russian version: [CHANGELO
   of the project (common in a firmware's root file system) — instead of showing only the path.
 - **Images on MLX models stored in a single file.** A model without a `model.safetensors.index.json` (one
   `model.safetensors`) had its vision tower overlooked, so it answered as text-only; it now reads images.
-- **Reliable code exploration & editing under tight RAM:** discarded truncated XML tool calls cut off by RAM token
-  caps, capped un-ranged `read_file` and per-file `search` outputs, made `list_dir` breadth-first so `build/` never
-  hides sibling folders, pruned old tool outputs from context, detected `A-B-A-B` tool loops, and made expanded tool
-  steps display deterministic file paths and line ranges instead of random argument values.
-- **Chat scroll jump, text selection & GitHub Actions `macos-15` CI:** fixed chat jumping back to the top during
-  streaming updates; widened text-selection hit targets on user, error, approval and question cards; fixed a Swift
-  compiler type-check timeout in `Workspace.swift`, skipped the optional `mlx_lm` test when absent, eliminated
-  `socket.getfqdn()` localhost hangs in HTTP servers and tests, and adjusted MoE fp16 VM tolerance.
+- **Reliable code exploration & editing under tight RAM and across "continue" turns:** discarded truncated XML tool
+  calls cut off by RAM token caps; capped un-ranged `read_file` and per-file `search` outputs; fixed `search` on
+  single file paths and `**/*.ext` globs; auto-resolved bare filenames on read/search (with `did you mean:` hints when
+  ambiguous); preserved tool-step path history across `"continue"` turns; made `list_dir` breadth-first so `build/`
+  never hides sibling folders; pruned old tool outputs from context; detected `A-B-A-B` tool loops; added a read-only
+  loop nudge; expanded the auto-nudge for narrated next steps (stopping models from pausing after every micro-step);
+  and made expanded tool steps display deterministic file paths and line ranges.
+- **Chat scroll jump, empty Changes alignment, text selection & GitHub Actions `macos-15` CI:** fixed chat jumping back
+  to the top during streaming updates and kept the empty `Changes` sidebar tab top-aligned; widened text-selection hit
+  targets on user, error, approval and question cards; fixed a Swift compiler type-check timeout in `Workspace.swift`,
+  skipped the optional `mlx_lm` test when absent, eliminated `socket.getfqdn()` localhost hangs in HTTP servers and
+  tests, and adjusted MoE fp16 VM tolerance.
 
 ## 1.5.0 — 25 November
 

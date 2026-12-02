@@ -346,11 +346,13 @@ struct GitModuleView: View {
                         .help((g.remotes ?? []).isEmpty ? "No remote configured" : "Send commits to the remote")
                 }
                 if ModuleSettings.shared.isOn(.github) { Divider(); GitHubSection(ws: ws) }
+                Spacer(minLength: 0)
             } else {
                 Text("Not a git repository").foregroundColor(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .padding(8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onChange(of: ws.git?.files?.map(\.path) ?? []) { paths in selected = Set(paths) }
         .onAppear { selected = Set(ws.git?.files?.map(\.path) ?? []) }
     }

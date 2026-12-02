@@ -766,21 +766,41 @@ class Agent:
 
     def t_search(self, pattern, path=".", glob=None):
         rx, out = re.compile(pattern), []
-        for d, dirs, files in os.walk(self.path(path)):
+
+        def _glob_match(name, rel_path):
+            if not glob:
+                return True
+            if fnmatch.fnmatch(name, glob) or fnmatch.fnmatch(rel_path, glob):
+                return True
+            if glob.startswith("**/"):
+                sub = glob[3:]
+                return fnmatch.fnmatch(rel_path, sub) or fnmatch.fnmatch(name, sub)
+            return False
+
+        def _scan_file(full):
+            try:
+                with open(full, errors="strict") as fh:
+                    for n, line in enumerate(fh, 1):
+                        if rx.search(line):
+                            out.append(f"{self.rel(full)}:{n}: {line.rstrip()[:200]}")
+                            if len(out) >= 200:
+                                return True
+            except (UnicodeDecodeError, OSError):
+                return False
+            return False
+
+        target = self.path(path)
+        if os.path.isfile(target):
+            _scan_file(target)
+            return ("\n".join(out) + ("\n…" if len(out) >= 200 else "")) if out else "(no matches)"
+        for d, dirs, files in os.walk(target):
             dirs[:] = [x for x in dirs if x not in SKIP_DIRS and not x.startswith(".")]
             for f in files:
-                if glob and not fnmatch.fnmatch(f, glob):
-                    continue
                 full = os.path.join(d, f)
-                try:
-                    with open(full, errors="strict") as fh:
-                        for n, line in enumerate(fh, 1):
-                            if rx.search(line):
-                                out.append(f"{self.rel(full)}:{n}: {line.rstrip()[:200]}")
-                                if len(out) >= 200:
-                                    return "\n".join(out) + "\n…"
-                except (UnicodeDecodeError, OSError):
+                if not _glob_match(f, self.rel(full)):
                     continue
+                if _scan_file(full):
+                    return "\n".join(out) + "\n…"
         return "\n".join(out) or "(no matches)"
 
     def show_diff(self, path, old, new):

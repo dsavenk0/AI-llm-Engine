@@ -292,6 +292,7 @@ struct Composer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            quickRepliesStrip
             queueStrip
             chips
             ComposerTextView(text: $draft, placeholder: "Just chat, or describe a task…",
@@ -362,6 +363,34 @@ struct Composer: View {
             }.font(.callout)
             if let n = dictation.note { Text(n).font(.caption).foregroundColor(Palette.yellow) }
         }.padding(10).background(Palette.panel)
+    }
+
+    @ViewBuilder
+    private var quickRepliesStrip: some View {
+        let replies = store.suggestedReplies
+        if !replies.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(replies) { reply in
+                        Button { store.send(reply.prompt) } label: {
+                            HStack(spacing: 5) {
+                                Text(reply.label)
+                                Image(systemName: "arrow.right").font(.system(size: 10, weight: .semibold))
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(Palette.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Palette.accent.opacity(0.13), in: Capsule())
+                            .overlay(Capsule().stroke(Palette.accent.opacity(0.35), lineWidth: 1))
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help(reply.prompt)
+                    }
+                }
+            }
+        }
     }
 
     @ViewBuilder

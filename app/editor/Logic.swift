@@ -11,7 +11,7 @@ enum AgentEvent: Equatable {
     case tool(id: String, name: String, category: String, args: [String: String])
     case approval(id: String, kind: String, path: String?, old: String?, new: String?, command: String?, dangerous: String?)
     case question(id: String, question: String, options: [String])
-    case toolResult(id: String, name: String, ok: Bool, summary: String)
+    case toolResult(id: String, name: String, ok: Bool, summary: String, output: String)
     case imageProgress(id: String, text: String)      // preparation / model download / diffusion stage
     case webProgress(id: String, stage: String, detail: String, read: Int, found: Int, state: String)
                                                       // web research: planning / searching / reading / checking / done
@@ -48,7 +48,7 @@ enum AgentEvent: Equatable {
             return .question(id: s("id") ?? "", question: s("question") ?? "", options: obj["options"] as? [String] ?? [])
         case "tool_result":
             return .toolResult(id: s("id") ?? "", name: s("name") ?? "", ok: obj["ok"] as? Bool ?? true,
-                               summary: s("summary") ?? "")
+                               summary: s("summary") ?? "", output: s("output") ?? "")
         case "image_progress":
             return .imageProgress(id: s("id") ?? "", text: s("text") ?? "Creating image…")
         case "image": return s("path").map { .image(id: s("id") ?? "", path: $0, prompt: s("prompt") ?? "") }
@@ -101,7 +101,7 @@ struct ImageCardState: Codable, Equatable {
             stage = nil
             pending = false
             return .updated
-        case .toolResult(let id, let name, let ok, _)
+        case .toolResult(let id, let name, let ok, _, _)
             where id == callID && name == "generate_image" && !ok && pending:
             return .remove
         default:
@@ -132,6 +132,18 @@ struct ActivityCounts: Equatable, Codable {
     }
 
     var isEmpty: Bool { self == ActivityCounts() }
+
+    mutating func merge(_ other: ActivityCounts) {
+        searches += other.searches
+        explores += other.explores
+        reads += other.reads
+        edits += other.edits
+        commands += other.commands
+        questions += other.questions
+        webs += other.webs
+        images += other.images
+        if let p = other.pages { pages = (pages ?? 0) + p }
+    }
 
     /// English summary; the UI localises around it.
     func summary() -> String {

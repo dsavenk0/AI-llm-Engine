@@ -540,7 +540,7 @@ private struct IDELayout: View {
                         Divider()
                     }
                     if ws.leftTab == 0 || !modules.isOn(.git) { FilesModuleView(ws: ws) } else { GitModuleView(ws: ws) }
-                }.frame(width: left)
+                }.frame(width: left).frame(maxHeight: .infinity, alignment: .top)
                 SplitHandle(axis: .columns, size: $leftWidth, range: 190...max(190, min(400, g.size.width * 0.3)),
                             key: "editor.ide.left")
                 EditorArea(ws: ws).frame(minWidth: 380, maxWidth: .infinity)

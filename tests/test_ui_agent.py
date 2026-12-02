@@ -284,10 +284,13 @@ class TestEditsAndCommands(Base):
 
     def test_an_approved_command_runs_in_the_project(self):
         ScriptedEngine.script = [[call(1, "run", {"command": "cat README.md; exit 3"})], [text("ok")]]
-        self.agent("run", react=self.approve(True))
+        ev = self.agent("run", react=self.approve(True))
         tool_msg = [m for m in ScriptedEngine.seen[1]["messages"] if m["role"] == "tool"][0]
         self.assertTrue(tool_msg["content"].startswith("exit code 3"))
         self.assertIn("# Demo", tool_msg["content"])
+        tr = [e for e in ev if e.get("type") == "tool_result"][-1]
+        self.assertIn("exit code 3", tr["output"])
+        self.assertIn("# Demo", tr["output"])
 
     def test_edit_outside_the_project_is_refused_before_any_approval(self):
         ScriptedEngine.script = [[call(1, "write_file", {"path": "../escape.txt", "content": "x"})], [text("ok")]]
@@ -855,3 +858,79 @@ class TestStuckAgent(Base):
         self.assertEqual(ScriptedEngine.health["mem_limit"], 0.92)
         self.assertEqual(ev[-1]["type"], "done")
         self.assertIn("All good", "".join(e["text"] for e in ev if e["type"] == "delta"))
+
+    def test_search_works_on_file_path_and_path_globs(self):
+        ui_dir = os.path.join(self.root, "packages", "ui")
+        os.makedirs(ui_dir, exist_ok=True)
+        with open(os.path.join(ui_dir, "index.html"), "w") as f:
+            f.write("<button id='sandbox-toggle'>Run</button>\n")
+        with open(os.path.join(ui_dir, "mod.js"), "w") as f:
+            f.write("const needleValue = 42;\n")
+        ScriptedEngine.script = [
+            [call(1, "search", {"pattern": "sandbox-toggle", "path": "packages/ui/index.html"})],
+            [call(2, "search", {"pattern": "needleValue", "path": ".", "glob": "**/*.js"})],
+            [text("ok")],
+        ]
+        ev = self.agent("find")
+        self.assertEqual(ev[-1]["type"], "done")
+        r1 = [m["content"] for m in ScriptedEngine.seen[1]["messages"] if m["role"] == "tool"][-1]
+        r2 = [m["content"] for m in ScriptedEngine.seen[2]["messages"] if m["role"] == "tool"][-1]
+        self.assertIn("packages/ui/index.html:1:", r1)
+        self.assertIn("packages/ui/mod.js:1:", r2)
+
+    def test_bare_filename_auto_resolves_and_hints_when_ambiguous(self):
+        ui_dir = os.path.join(self.root, "packages", "ui")
+        docs_dir = os.path.join(self.root, "docs")
+        os.makedirs(ui_dir, exist_ok=True)
+        with open(os.path.join(ui_dir, "index.html"), "w") as f:
+            f.write("<h1>Unique</h1>\n")
+        ScriptedEngine.script = [
+            [call(1, "read_file", {"path": "index.html"})],
+            [text("ok")],
+        ]
+        ev = self.agent("read index")
+        self.assertEqual(ev[-1]["type"], "done")
+        r1 = [m["content"] for m in ScriptedEngine.seen[1]["messages"] if m["role"] == "tool"][-1]
+        self.assertIn("resolved 'index.html' -> 'packages/ui/index.html'", r1)
+        self.assertIn("<h1>Unique</h1>", r1)
+
+        os.makedirs(docs_dir, exist_ok=True)
+        with open(os.path.join(docs_dir, "index.html"), "w") as f:
+            f.write("<h1>Docs</h1>\n")
+        ScriptedEngine.script = [
+            [call(1, "read_file", {"path": "index.html"})],
+            [text("ok")],
+        ]
+        ev = self.agent("read ambiguous index")
+        self.assertEqual(ev[-1]["type"], "done")
+        r2 = [m["content"] for m in ScriptedEngine.seen[-1]["messages"] if m["role"] == "tool"][-1]
+        self.assertIn("did you mean:", r2)
+        self.assertIn("packages/ui/index.html", r2)
+        self.assertIn("docs/index.html", r2)
+
+    def test_looks_like_unexecuted_action_handles_long_or_fenced_pauses(self):
+        with_fence = (
+            "Найдено:\n\n```javascript\ndocument.getElementById('sandbox').onclick = toggleSandboxMode;\n```\n\n"
+            "**Следующий шаг:** Прочитать тело функции `toggleSandboxMode()` в `index.html`."
+        )
+        self.assertTrue(agentloop._looks_like_unexecuted_action(with_fence))
+        long_ru = ("Анализ длинного контекста. " * 25) + "\n\nТеперь я прочитаю файл `nano-api.js`, чтобы внести правку."
+        self.assertGreater(len(long_ru), 600)
+        self.assertTrue(agentloop._looks_like_unexecuted_action(long_ru))
+        self.assertFalse(agentloop._looks_like_unexecuted_action(
+            "Готово: исправление внесено в `src/app.py` и все тесты прошли."
+        ))
+        self.assertFalse(agentloop._looks_like_unexecuted_action("Вот пример:\n```python\nreturn 2"))
+
+    def test_read_only_streak_nudges_model_to_start_editing(self):
+        lines = "\n".join(f"line {i}" for i in range(1, 30)) + "\n"
+        with open(os.path.join(self.root, "scan.txt"), "w") as f:
+            f.write(lines)
+        ScriptedEngine.script = [
+            [call(i + 1, "read_file", {"path": "scan.txt", "start": i + 1, "end": i + 2})]
+            for i in range(10)
+        ] + [[text("done")]]
+        ev = self.agent("keep scanning", mode="auto")
+        self.assertEqual(ev[-1]["type"], "done")
+        last_tool_msg = [m["content"] for m in ScriptedEngine.seen[10]["messages"] if m["role"] == "tool"][-1]
+        self.assertIn("spent 10 steps exploring without making edits", last_tool_msg)

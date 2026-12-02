@@ -35,6 +35,21 @@ struct QuestionInfo: Codable, Equatable {
     var id: String, question: String, options: [String]
 }
 
+struct ToolStepDetail: Codable, Equatable, Identifiable {
+    var id: String
+    var name: String
+    var title: String
+    var input: String
+    var output: String?
+    var ok: Bool?
+}
+
+struct QuickReply: Identifiable, Equatable {
+    let id: String
+    let label: String
+    let prompt: String
+}
+
 struct ChatItem: Identifiable, Codable, Equatable {
     enum Kind: String, Codable { case user, assistant, activity, approval, question, error, image, modelSwitch }
     var id = UUID()
@@ -43,6 +58,7 @@ struct ChatItem: Identifiable, Codable, Equatable {
     var reasoning = ""
     var attached: [String] = []
     var steps: [String] = []              // activity: "search: def run" …
+    var details: [ToolStepDetail]? = nil  // structured inputs & outputs for each step (optional for old saves)
     var counts = ActivityCounts()
     var approval: ApprovalInfo?
     var question: QuestionInfo?
@@ -459,15 +475,36 @@ final class ChatStore: ObservableObject {
 
     // MARK: context
 
-    /// The model sees the plain conversation (activity cards and approvals are for the human).
+    /// The model sees the conversation plus compact summaries of prior tool calls so "continue" turns remember
+    /// which files were already read, searched, or edited (instead of losing paths when assistant text is empty).
     private func plainHistory() -> [[String: String]] {
-        items.compactMap { item -> [String: String]? in
+        var out: [[String: String]] = []
+        var pendingSteps: [String] = []
+        for item in items {
             switch item.kind {
-            case .user: return ["role": "user", "content": item.text]
-            case .assistant: return item.text.isEmpty ? nil : ["role": "assistant", "content": item.text]
-            default: return nil
+            case .activity:
+                if !item.steps.isEmpty { pendingSteps.append(contentsOf: item.steps) }
+            case .user:
+                if !pendingSteps.isEmpty {
+                    let tail = pendingSteps.suffix(18).joined(separator: "; ")
+                    out.append(["role": "assistant", "content": "[Tool actions already performed: \(tail)]"])
+                    pendingSteps.removeAll()
+                }
+                out.append(["role": "user", "content": item.text])
+            case .assistant:
+                guard !item.text.isEmpty else { continue }
+                var body = item.text
+                if !pendingSteps.isEmpty {
+                    let tail = pendingSteps.suffix(8).joined(separator: "; ")
+                    body = "[Tools used: \(tail)]\n" + body
+                    pendingSteps.removeAll()
+                }
+                out.append(["role": "assistant", "content": body])
+            default:
+                break
             }
         }
+        return out
     }
 
     /// What the next request will carry, roughly (see ContextMeter).
@@ -592,6 +629,52 @@ final class ChatStore: ObservableObject {
                 return (L("Model is working…", "Модель генерирует…"), nil)
             }
             return (L("Waiting for model…", "Ожидание модели…"), nil)
+        }
+    }
+
+    // MARK: quick replies & queue
+
+    /// Contextual one-click quick replies shown with an arrow shortcut above the composer when the agent
+    /// pauses at the step limit, stops on a loop, or invites continuation.
+    var suggestedReplies: [QuickReply] {
+        guard !busy, let last = items.last else { return [] }
+        if items.contains(where: { ($0.kind == .approval || $0.kind == .question) && $0.resolved == nil }) {
+            return []
+        }
+        switch last.kind {
+        case .error:
+            let low = last.text.lowercased()
+            if low.contains("continue") || low.contains("stopped after") {
+                return [
+                    QuickReply(id: "continue", label: L("Continue", "Продолжить"), prompt: "continue"),
+                    QuickReply(id: "summary", label: L("Summarize progress", "Подведи итог"),
+                               prompt: L("Briefly summarize what you found so far and what remains.",
+                                         "Кратко подведи итог: что уже нашёл и что осталось сделать."))
+                ]
+            }
+            if low.contains("three times") || low.contains("failed") {
+                return [
+                    QuickReply(id: "alt", label: L("Try another approach", "Другой подход"),
+                               prompt: L("Stop repeating that call and try another approach to edit the code directly.",
+                                         "Не повторяй этот вызов — попробуй другой подход и перейди к правке кода.")),
+                    QuickReply(id: "continue", label: L("Continue", "Продолжить"), prompt: "continue")
+                ]
+            }
+            return []
+        case .assistant:
+            let trimmed = last.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return [] }
+            let low = trimmed.lowercased()
+            if low.contains("следующий шаг") || low.contains("next step") || low.contains("продолж")
+                || low.contains("continue") || trimmed.hasSuffix("?") {
+                return [
+                    QuickReply(id: "next", label: L("Continue", "Продолжить"),
+                               prompt: L("Continue and execute the next step.", "Продолжай и выполни следующий шаг."))
+                ]
+            }
+            return []
+        default:
+            return []
         }
     }
 
@@ -822,6 +905,22 @@ final class ChatStore: ObservableObject {
         return rest.isEmpty ? name : "\(name): \(clip(rest))"
     }
 
+    /// Raw input string shown inside expandable command/tool execution cards (`IN`).
+    static func formatToolInput(name: String, args: [String: String]) -> String {
+        if name == "run", let cmd = args["command"], !cmd.isEmpty { return cmd }
+        if let p = args["path"], !p.isEmpty {
+            let extra = args.keys.sorted().filter { $0 != "path" }.compactMap { k -> String? in
+                guard let v = args[k], !v.isEmpty else { return nil }
+                return "\(k)=\(v)"
+            }.joined(separator: ", ")
+            return extra.isEmpty ? p : "\(p) (\(extra))"
+        }
+        return args.keys.sorted().compactMap { k -> String? in
+            guard let v = args[k], !v.isEmpty else { return nil }
+            return "\(k)=\(v)"
+        }.joined(separator: "\n")
+    }
+
     private func apply(_ ev: AgentEvent) {
         if case .browserRequest(let id, let request) = ev { driveBrowser(id: id, request: request); return }
         mutate { s in
@@ -858,7 +957,18 @@ final class ChatStore: ObservableObject {
                 if !lastIs(.activity) { s.items.append(ChatItem(kind: .activity)) }
                 let n = s.items.count - 1
                 s.items[n].counts.add(category: category)
-                s.items[n].steps.append(Self.formatToolStep(name: name, args: args))
+                let title = Self.formatToolStep(name: name, args: args)
+                s.items[n].steps.append(title)
+                var list = s.items[n].details ?? []
+                list.append(ToolStepDetail(
+                    id: id,
+                    name: name,
+                    title: title,
+                    input: Self.formatToolInput(name: name, args: args),
+                    output: nil,
+                    ok: nil
+                ))
+                s.items[n].details = list
                 if name == "generate_image", !s.items.contains(where: { $0.imageState?.callID == id }) {
                     let prompt = args["prompt"] ?? ""
                     s.items.append(ChatItem(kind: .image, text: prompt,
@@ -883,8 +993,29 @@ final class ChatStore: ObservableObject {
             case .question(let id, let q, let options):
                 activeTool = nil; lastActivityKind = nil
                 s.items.append(ChatItem(kind: .question, question: QuestionInfo(id: id, question: q, options: options)))
-            case .toolResult(_, let name, let ok, let summary):
+            case .toolResult(let id, let name, let ok, let summary, let output):
                 activeTool = nil; lastActivityKind = nil
+                let fullOut = output.isEmpty ? summary : output
+                var matched = false
+                for i in s.items.indices.reversed() where s.items[i].kind == .activity {
+                    guard var list = s.items[i].details else { continue }
+                    if let j = list.lastIndex(where: { $0.id == id && !id.isEmpty })
+                        ?? list.lastIndex(where: { $0.name == name && $0.ok == nil }) {
+                        list[j].ok = ok
+                        list[j].output = fullOut
+                        s.items[i].details = list
+                        matched = true
+                        break
+                    }
+                }
+                if !matched, !fullOut.isEmpty, let i = s.items.lastIndex(where: { $0.kind == .activity }) {
+                    var list = s.items[i].details ?? []
+                    if let j = list.lastIndex(where: { $0.ok == nil }) {
+                        list[j].ok = ok
+                        list[j].output = fullOut
+                        s.items[i].details = list
+                    }
+                }
                 if name == "generate_image", !ok {
                     _ = applyImage(ev)
                 }
@@ -1016,6 +1147,18 @@ private struct EndMaxYKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
+private enum ChatBlock: Identifiable {
+    case single(ChatItem)
+    case trace([ChatItem])
+
+    var id: UUID {
+        switch self {
+        case .single(let item): return item.id
+        case .trace(let items): return items[0].id
+        }
+    }
+}
+
 struct ChatModuleView: View {
     @ObservedObject var ws: Workspace
     @ObservedObject var store: ChatStore
@@ -1026,6 +1169,36 @@ struct ChatModuleView: View {
 
     private var pendingQuestion: ChatItem? {
         store.items.last { $0.kind == .question && $0.resolved == nil && $0.question != nil && !dismissedQuestionIDs.contains($0.id) }
+    }
+
+    private func isTraceItem(_ item: ChatItem) -> Bool {
+        if item.kind == .activity { return true }
+        return item.kind == .assistant
+            && item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !item.reasoning.isEmpty
+    }
+
+    private func groupBlocks(_ items: [ChatItem]) -> [ChatBlock] {
+        var out: [ChatBlock] = []
+        var run: [ChatItem] = []
+        func flush() {
+            if run.count >= 2 {
+                out.append(.trace(run))
+            } else if let one = run.first {
+                out.append(.single(one))
+            }
+            run.removeAll()
+        }
+        for item in items {
+            if isTraceItem(item) {
+                run.append(item)
+            } else {
+                flush()
+                out.append(.single(item))
+            }
+        }
+        flush()
+        return out
     }
 
     private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool = false) {
@@ -1044,7 +1217,14 @@ struct ChatModuleView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 10) {
                             if store.items.isEmpty { EmptyChat() }
-                            ForEach(store.items) { item in ChatItemView(item: item, ws: ws, store: store).id(item.id) }
+                            ForEach(groupBlocks(store.items)) { block in
+                                switch block {
+                                case .single(let item):
+                                    ChatItemView(item: item, ws: ws, store: store).id(item.id)
+                                case .trace(let group):
+                                    AgentTraceGroup(items: group).id(group[0].id)
+                                }
+                            }
                             if store.busy { LiveStatusRow(ws: ws, store: store) }
                             Color.clear.frame(height: 1).id("end")
                                 .background(GeometryReader { g in
@@ -1237,48 +1417,60 @@ struct ChatItemView: View {
                 }
             }
         case .activity:
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 4) {
                 Button { showSteps.toggle() } label: {
                     HStack(spacing: 4) {
                         Text([item.text, item.counts.summary()].filter { !$0.isEmpty }.joined(separator: " · "))
                             .foregroundColor(.secondary)
                         Image(systemName: showSteps ? "chevron.down" : "chevron.right").font(.caption2).foregroundColor(.secondary)
                     }
+                    .contentShape(Rectangle())
                 }.buttonStyle(.plain)
                 if showSteps {
-                    VStack(alignment: .leading, spacing: 3) {
-                        ForEach(Array(item.steps.enumerated()), id: \.offset) { _, s in
-                            let isEdit = s.hasPrefix("edit_file:") || s.hasPrefix("write_file:")
-                            HStack(alignment: .top, spacing: 6) {
-                                Image(systemName: Self.stepIcon(s))
-                                    .font(.system(size: 10))
-                                    .foregroundColor(isEdit ? Palette.accent : .secondary)
-                                    .frame(width: 12, alignment: .center)
-                                    .padding(.top, 2)
-                                Text(s)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundColor(isEdit ? Palette.accent : .secondary)
-                                    .lineLimit(2)
-                                    .textSelection(.enabled)
-                            }
-                        }
-                    }.padding(.leading, 8).padding(.top, 2)
+                    ToolStepsList(item: item).padding(.leading, 8).padding(.top, 2)
                 }
-            }.font(.callout)
+            }
+            .font(.callout)
+            .onAppear {
+                if item.details?.contains(where: { $0.name == "run" }) == true { showSteps = true }
+            }
+            .onChange(of: item.details?.count ?? 0) { _ in
+                if item.details?.last?.name == "run" { showSteps = true }
+            }
         case .approval:
             if let a = item.approval { ApprovalCard(item: item, a: a, store: store) }
         case .question:
             if let q = item.question { QuestionCard(item: item, q: q, store: store) }
         case .error:
-            HStack(alignment: .top, spacing: 6) {
-                Image(systemName: "exclamationmark.triangle").foregroundColor(.red).padding(.top, 2)
-                Text(item.text)
-                    .foregroundColor(.red)
-                    .font(.callout)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-                CopyButton(text: item.text)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle").foregroundColor(.red).padding(.top, 2)
+                    Text(item.text)
+                        .foregroundColor(.red)
+                        .font(.callout)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                    CopyButton(text: item.text)
+                }
+                if !store.busy, item.id == store.items.last?.id, item.text.lowercased().contains("continue") {
+                    Button { store.send("continue") } label: {
+                        HStack(spacing: 5) {
+                            Text(L("Continue", "Продолжить"))
+                            Image(systemName: "arrow.right")
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundColor(Palette.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Palette.accent.opacity(0.14), in: Capsule())
+                        .overlay(Capsule().stroke(Palette.accent.opacity(0.4), lineWidth: 1))
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.leading, 22)
+                    .help(L("Send “continue”", "Отправить «continue»"))
+                }
             }
             .contentShape(Rectangle())
             .contextMenu {
@@ -1292,7 +1484,7 @@ struct ChatItemView: View {
         }
     }
 
-    private static func stepIcon(_ step: String) -> String {
+    static func stepIcon(_ step: String) -> String {
         if step.hasPrefix("read_file") { return "doc.text" }
         if step.hasPrefix("edit_file") || step.hasPrefix("write_file") { return "pencil" }
         if step.hasPrefix("search") { return "magnifyingglass" }
@@ -1300,6 +1492,263 @@ struct ChatItemView: View {
         if step.hasPrefix("run") { return "terminal" }
         if step.hasPrefix("web_") || step.hasPrefix("browser_") { return "globe" }
         return "wrench"
+    }
+}
+
+/// Collapses consecutive `.activity` and reasoning-only items into a single compact expandable tree row.
+private struct AgentTraceGroup: View {
+    let items: [ChatItem]
+    @State private var expanded = false
+
+    private var summaryText: String {
+        var counts = ActivityCounts()
+        var stepsTotal = 0
+        var reasoningCount = 0
+        for item in items {
+            counts.merge(item.counts)
+            stepsTotal += item.steps.count
+            if item.kind == .assistant && !item.reasoning.isEmpty { reasoningCount += 1 }
+        }
+        let c = counts.summary()
+        let countLabel = stepsTotal > 0
+            ? L("\(stepsTotal) step\(stepsTotal == 1 ? "" : "s")", "Шагов: \(stepsTotal)")
+            : L("\(reasoningCount) thought\(reasoningCount == 1 ? "" : "s")", "Рассуждений: \(reasoningCount)")
+        return c.isEmpty ? countLabel : "\(countLabel) · \(c)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeOut(duration: 0.14)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .frame(width: 12)
+                    Text(summaryText)
+                        .font(.callout)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer()
+                    Text(expanded ? L("Collapse", "Свернуть") : L("Expand", "Развернуть"))
+                        .font(.caption2)
+                        .foregroundColor(.secondary.opacity(0.8))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(Palette.hairline, lineWidth: 1))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if expanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(items) { item in
+                        if item.kind == .activity {
+                            ToolStepsList(item: item)
+                        } else if !item.reasoning.isEmpty {
+                            Collapsible(title: L("Reasoning", "Рассуждение")) {
+                                Text(item.reasoning)
+                                    .font(.callout)
+                                    .foregroundColor(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                            .font(.callout)
+                        }
+                    }
+                }
+                .padding(.leading, 10)
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(Palette.hairline).frame(width: 1.5).padding(.leading, 3)
+                }
+            }
+        }
+    }
+}
+
+/// Renders all steps of a single `.activity` item: `run` commands as `IN`/`OUT` Bash cards,
+/// and other tool steps with clickable `OUT` inspection when output is available.
+private struct ToolStepsList: View {
+    let item: ChatItem
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let details = item.details, !details.isEmpty {
+                ForEach(details) { detail in
+                    if detail.name == "run" {
+                        CommandExecutionCard(detail: detail)
+                    } else {
+                        ToolStepRow(title: detail.title, detail: detail)
+                    }
+                }
+            } else {
+                ForEach(Array(item.steps.enumerated()), id: \.offset) { _, s in
+                    ToolStepRow(title: s, detail: nil)
+                }
+            }
+        }
+    }
+}
+
+/// Single non-command step row; clicking it toggles the tool's `OUT` output when available.
+private struct ToolStepRow: View {
+    let title: String
+    let detail: ToolStepDetail?
+    @State private var showOut = false
+
+    private var hasOutput: Bool {
+        guard let out = detail?.output, !out.isEmpty else { return false }
+        return true
+    }
+
+    var body: some View {
+        let isEdit = title.hasPrefix("edit_file:") || title.hasPrefix("write_file:")
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: ChatItemView.stepIcon(title))
+                    .font(.system(size: 10))
+                    .foregroundColor(detail?.ok == false ? .red : (isEdit ? Palette.accent : .secondary))
+                    .frame(width: 12, alignment: .center)
+                    .padding(.top, 2)
+                Text(title)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(detail?.ok == false ? .red : (isEdit ? Palette.accent : .secondary))
+                    .lineLimit(2)
+                    .textSelection(.enabled)
+                Spacer(minLength: 4)
+                if hasOutput {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.12)) { showOut.toggle() }
+                    } label: {
+                        HStack(spacing: 2) {
+                            Text("OUT").font(.system(size: 9, weight: .semibold, design: .monospaced))
+                            Image(systemName: showOut ? "chevron.down" : "chevron.right").font(.system(size: 8))
+                        }
+                        .foregroundColor(.secondary.opacity(0.8))
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            if showOut, let out = detail?.output, !out.isEmpty {
+                VStack(alignment: .trailing, spacing: 2) {
+                    HStack {
+                        Spacer()
+                        CopyButton(text: out, labeled: false)
+                    }
+                    ScrollView {
+                        Text(out)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                            .padding(6)
+                    }
+                    .frame(maxHeight: 160)
+                    .background(Palette.field, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Palette.hairline, lineWidth: 1))
+                }
+                .padding(.leading, 18)
+            }
+        }
+    }
+}
+
+/// Command card (`● Bash` + `IN` / `OUT` sections) showing the exact executed command and its stdout/stderr.
+private struct CommandExecutionCard: View {
+    let detail: ToolStepDetail
+    @State private var expanded = true
+
+    private var dotColor: Color {
+        switch detail.ok {
+        case .some(true): return .green
+        case .some(false): return .red
+        case .none: return Palette.accent
+        }
+    }
+
+    private var oneLinePreview: String {
+        detail.input
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Circle().fill(dotColor).frame(width: 7, height: 7)
+                Text("Bash").font(.system(size: 12, weight: .semibold))
+                Text(oneLinePreview)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                CopyButton(text: detail.output ?? detail.input)
+                Button {
+                    withAnimation(.easeOut(duration: 0.12)) { expanded.toggle() }
+                } label: {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            if expanded {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Text("IN")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.secondary.opacity(0.75))
+                            .frame(width: 26, alignment: .leading)
+                            .padding(.top, 2)
+                        ScrollView {
+                            Text(detail.input)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                        }
+                        .frame(maxHeight: 120)
+                    }
+                    .padding(8)
+
+                    Divider()
+
+                    HStack(alignment: .top, spacing: 8) {
+                        Text("OUT")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundColor(detail.ok == false ? .red : .secondary.opacity(0.75))
+                            .frame(width: 26, alignment: .leading)
+                            .padding(.top, 2)
+                        ScrollView {
+                            Text(detail.output ?? L("Running…", "Выполняется…"))
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundColor(detail.ok == false ? .red : .secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                        }
+                        .frame(maxHeight: 200)
+                        if let out = detail.output, !out.isEmpty {
+                            CopyButton(text: out)
+                        }
+                    }
+                    .padding(8)
+                }
+                .background(Palette.field, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Palette.hairline, lineWidth: 1))
+            }
+        }
+        .padding(.vertical, 2)
     }
 }
 

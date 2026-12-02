@@ -34,8 +34,8 @@ eq(AgentEvent.parse(line: #"data: {"type":"approval","id":"p1","kind":"plan","ne
    "Plan Mode's own approval, the plan text in `new`")
 eq(AgentEvent.parse(line: #"data: {"type":"question","id":"q","question":"Which?","options":["a","b"]}"#),
    .question(id: "q", question: "Which?", options: ["a", "b"]), "question")
-eq(AgentEvent.parse(line: #"data: {"type":"tool_result","id":"c1","name":"search","ok":false,"summary":"error: x"}"#),
-   .toolResult(id: "c1", name: "search", ok: false, summary: "error: x"), "tool_result")
+eq(AgentEvent.parse(line: #"data: {"type":"tool_result","id":"c1","name":"search","ok":false,"summary":"error: x","output":"full traceback"}"#),
+   .toolResult(id: "c1", name: "search", ok: false, summary: "error: x", output: "full traceback"), "tool_result")
 eq(AgentEvent.parse(line: #"data: {"type":"done"}"#), .done, "done")
 eq(AgentEvent.parse(line: #"data: {"type":"error","message":"boom"}"#), .error("boom"), "error")
 check(AgentEvent.parse(line: "data: [DONE]") == nil, "[DONE] is not an event")
@@ -85,11 +85,15 @@ eq(card.apply(.image(id: "i1", path: ".llm/images/a.png", prompt: "a red fox")),
    "result completes the same card")
 check(!card.pending && card.stage == nil && card.path == ".llm/images/a.png" && card.prompt == "a red fox",
       "the PNG replaces the skeleton and keeps the final prompt")
-eq(card.apply(.toolResult(id: "i1", name: "search", ok: false, summary: "failed")), .ignored,
+eq(card.apply(.toolResult(id: "i1", name: "search", ok: false, summary: "failed", output: "")), .ignored,
    "another tool cannot remove an image card")
 var failedCard = ImageCardState(callID: "i2", prompt: "unfinished")
-eq(failedCard.apply(.toolResult(id: "i2", name: "generate_image", ok: false, summary: "failed")), .remove,
+eq(failedCard.apply(.toolResult(id: "i2", name: "generate_image", ok: false, summary: "failed", output: "")), .remove,
    "a failed image tool removes its unfinished card")
+var merged = ActivityCounts()
+merged.merge(one)
+merged.merge(page)
+eq(merged.summary(), "Explored 1 file, checked the page in 2 steps, ran 1 command", "ActivityCounts.merge sums all counters")
 
 // ── modes and effort
 eq(AgentMode.manual.next, .plan, "shift+tab goes to the next mode")
