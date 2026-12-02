@@ -15,6 +15,7 @@ import ipaddress
 import json
 import os
 import platform
+import re
 import select
 import shutil
 import subprocess
@@ -242,9 +243,10 @@ ACTIONS = ("click", "type", "press", "scroll", "back", "reload")
 
 SCHEMAS = {
     "server_start": {
-        "description": "Start a long-running command in the project in the background — typically the dev server "
-                       "(npm run dev, python -m http.server 8000, …) — and wait until it listens. Returns its address "
-                       "and first log lines. A running server with the same command is reused. Stop it when done.",
+        "description": "Start a long-running local server in the background and wait until it listens. Check "
+                       "package.json or project files first — never guess 'npm run dev' if there is no package.json "
+                       "(for static HTML files, prefer browser_open(path) directly or 'python3 -m http.server 8000'). "
+                       "A running server with the same command is reused. Stop it when done.",
         "properties": {"command": {"type": "string"},
                        "port": {"type": "integer", "description": "the port it serves on, if known"}},
         "required": ["command"]},
@@ -257,10 +259,10 @@ SCHEMAS = {
         "description": "Stop a server started with server_start (with no id: all of this project's).",
         "properties": {"id": {"type": "string"}}, "required": []},
     "browser_open": {
-        "description": "Open a page in a hidden browser (WebKit) — a local dev server (http://localhost:3000, or "
-                       "just 3000) or a project HTML file — and read it: its visible text, its interactive elements "
-                       "with refs (e1, e2…) for browser_act, and the errors it reported (console, exceptions, failed "
-                       "requests). Optional width/height emulate a window size, e.g. 390x844 for a phone.",
+        "description": "Open a page in Preview/WebKit — a project HTML file (e.g. path/to/index.html) or an actually "
+                       "running local server URL — and read its visible text, interactive element refs (e1, e2…) for "
+                       "browser_act, and console/JS errors. If the page requires login credentials you do not have, "
+                       "do not guess logins — edit source code directly or ask_user. Optional width/height emulate a viewport.",
         "properties": {"url": {"type": "string"}, "width": {"type": "integer"}, "height": {"type": "integer"}},
         "required": ["url"]},
     "browser_act": {
@@ -329,6 +331,12 @@ class Session:
             return "error: a command is required"
         if not self.approve_command(command):
             return "the user declined to start this server"
+        if (self.root and re.match(r"^(?:npm|npx|yarn|pnpm)\b", command)
+                and "--prefix" not in command and " -C " not in command
+                and not os.path.isfile(os.path.join(self.root, "package.json"))):
+            return ("error: no package.json in project root — cannot run npm/yarn/pnpm here. "
+                    "Inspect project files with list_dir, open a static HTML file directly with browser_open(path), "
+                    "or serve static files with 'python3 -m http.server 8000'.")
         try:
             s, note = self.registry.start(command, self.root, port=port)
         except RuntimeError as e:

@@ -858,7 +858,10 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("the last message must be from the user")
         items = P.attachments(body.get("attachments")) + P.inline_attachments(body.get("inline"))
         pictures = P.images(body.get("images"))
-        msgs = [{"role": m["role"], "content": m["content"]} for m in messages]
+        from harness import memory as _mem_clean
+        msgs = _mem_clean.repair_convo([{"role": m["role"], "content": m["content"]} for m in messages])
+        if not msgs or msgs[-1].get("role") != "user":
+            msgs = [{"role": m["role"], "content": m["content"]} for m in messages[-1:]]
         # saved skills (harness/skills.py): "/skills", "/skill …" are answered here; "$name" puts a skill in the turn
         skill_reply, skill_used = None, []
         if isinstance(msgs[-1]["content"], str):

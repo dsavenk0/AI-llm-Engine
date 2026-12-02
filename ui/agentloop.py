@@ -696,6 +696,12 @@ class Tools:
         return f"wrote {path} ({len(content.splitlines())} lines)" + edits.report(path, old, content, whole=True)
 
     def run_command(self, command, _call_id="", **_):
+        cmd_s = str(command or "").strip()
+        if (re.match(r"^(?:npm|yarn|pnpm)\s+", cmd_s)
+                and "--prefix" not in cmd_s and " -C " not in cmd_s
+                and not os.path.isfile(os.path.join(self.P.root, "package.json"))):
+            return ("error: no package.json in project root — do not guess npm/yarn/pnpm commands. "
+                    "Check project files with list_dir and edit source files directly.")
         danger = None
         try:
             from agent import dangerous_reason     # the terminal agent's list of always-confirm commands
@@ -1252,6 +1258,30 @@ def connect_mcp(project):
         return [], {}
 
 
+def _project_runtime_hint(root):
+    """Cheaply describe what build/run tooling actually exists at project root so small models never guess
+    `npm run dev` on localhost:3000 in non-Node projects (e.g. OpenWrt/static HTML/Python/Swift)."""
+    if not root or not os.path.isdir(root):
+        return ""
+    pkg = os.path.join(root, "package.json")
+    if os.path.isfile(pkg):
+        try:
+            with open(pkg, encoding="utf-8") as f:
+                scripts = (json.load(f).get("scripts") or {})
+            if isinstance(scripts, dict) and scripts:
+                names = ", ".join(list(scripts.keys())[:10])
+                return f"\n\nProject environment: package.json exists (scripts: {names})."
+        except (OSError, ValueError):
+            pass
+        return "\n\nProject environment: package.json exists in project root."
+    return (
+        "\n\nProject environment: NO package.json in project root (do NOT run npm/yarn/pnpm or assume "
+        "http://localhost:3000). For static HTML files open them directly with browser_open(path) or serve with "
+        "python3 -m http.server only when previewing is requested. If a web UI is behind an admin login form or "
+        "runs on an external device/router, edit the source files directly instead of trying to log in."
+    )
+
+
 def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=False, system_extra="", web=False,
               mode=None, effort=None, lite=False, preview=False,
               initial_convo=None, initial_seen_reads=None, initial_findings=None, on_save=None):
@@ -1302,6 +1332,7 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
             system_extra = _mem.plan_block(project.root) + system_extra
         except Exception:
             pass
+        system_extra = _project_runtime_hint(project.root) + system_extra
         system = {"role": "system",
                   "content": system_prompt(os.path.basename(project.root), system_extra, web, tools.mode,
                                            browser=tools.browser is not None)}

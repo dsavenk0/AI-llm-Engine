@@ -1087,3 +1087,30 @@ class TestStuckAgent(Base):
         self.assertTrue(res["ok"])
         self.assertTrue(res["removed"])
         self.assertFalse(os.path.exists(ctx_path))
+
+    def test_project_runtime_hint_blocks_guessed_npm_without_package_json(self):
+        ScriptedEngine.script = [
+            [call(1, "run", {"command": "npm run dev"})],
+            [text("Understood.")],
+        ]
+        ev = self.agent("check project", mode="auto")
+        self.assertEqual(ev[-1]["type"], "done")
+        sys_prompt = ScriptedEngine.seen[0]["messages"][0]["content"]
+        self.assertIn("NO package.json in project root", sys_prompt)
+        tool_out = [m["content"] for m in ScriptedEngine.seen[1]["messages"] if m["role"] == "tool"][-1]
+        self.assertIn("no package.json", tool_out)
+
+    def test_poisoned_plain_text_tool_history_is_stripped_automatically(self):
+        ScriptedEngine.script = [[text("Clean answer.")]]
+        ev = self.agent(
+            messages=[
+                {"role": "user", "content": "fix bug"},
+                {"role": "assistant", "content": '[Tools used: server_stop{id: null}]\nbrowser_screenshot{full_page: true}<tool_call|>'},
+                {"role": "user", "content": "продолжай"},
+            ],
+            mode="auto",
+        )
+        self.assertEqual(ev[-1]["type"], "done")
+        sent = ScriptedEngine.seen[0]["messages"]
+        self.assertFalse(any("<tool_call|>" in str(m.get("content") or "") for m in sent))
+        self.assertFalse(any("[Tools used:" in str(m.get("content") or "") for m in sent))

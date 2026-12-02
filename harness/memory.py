@@ -137,9 +137,30 @@ def _context_path(root, chat_id):
     return os.path.join(root, CONTEXT_DIR, safe + ".json")
 
 
+_POISONED_TOOL_TEXT_RE = None
+
+
+def is_poisoned_tool_text(text):
+    """True when an assistant text message contains leaked pseudo-tool-call syntax that would
+    corrupt in-context function calling on subsequent turns."""
+    global _POISONED_TOOL_TEXT_RE
+    if not isinstance(text, str) or not text:
+        return False
+    if _POISONED_TOOL_TEXT_RE is None:
+        import re
+        _POISONED_TOOL_TEXT_RE = re.compile(
+            r"(?:\[Tools used:|<tool_call\|>|<\|call>|"
+            r"\b(?:read_file|edit_file|write_file|search|list_dir|run|ask_user|"
+            r"server_start|server_stop|server_logs|browser_open|browser_act|browser_screenshot)\s*\{)",
+            re.IGNORECASE,
+        )
+    return bool(_POISONED_TOOL_TEXT_RE.search(text))
+
+
 def repair_convo(convo):
-    """Ensure every assistant tool_calls block is matched by tool results and drop orphaned tool rows,
-    so saved working context can safely move across MLX, GGUF (llama.cpp), and remote APIs."""
+    """Ensure every assistant tool_calls block is matched by tool results, drop orphaned tool rows,
+    and strip plain-text leaked tool-call turns so saved working context can safely move across
+    MLX, GGUF (llama.cpp), and remote APIs without poisoning function calling."""
     raw = [dict(m) for m in (convo or []) if isinstance(m, dict) and m.get("role") in ("user", "assistant", "tool")]
     out = []
     i = 0
@@ -148,6 +169,10 @@ def repair_convo(convo):
         role = m.get("role")
         if role == "tool":
             # Orphaned tool message without a preceding assistant tool_calls block — skip.
+            i += 1
+            continue
+        if role == "assistant" and not m.get("tool_calls") and is_poisoned_tool_text(m.get("content")):
+            # Drop corrupted plain-text tool-call echoes so models don't keep imitating them.
             i += 1
             continue
         if role == "assistant" and isinstance(m.get("tool_calls"), list) and m["tool_calls"]:
