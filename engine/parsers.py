@@ -18,8 +18,11 @@ REASONING_CHOICES = ("auto", "think", "none")
 TOOL_CHOICES = ("auto", "qwen_xml", "json", "mlx-lm", "none")
 TAGS_RE = re.compile(r"^tags:(\S{1,64})$")
 
-FUNC_RE = re.compile(r"<function=([^>\n]+)>(.*?)(?:</function>|$)", re.S)
+# Require closing </function>: a call cut off mid-generation (e.g. RAM cap to 16 tokens) must never be
+# executed as a broken half-parsed path ("packages/pine", ".\n</") or half-parsed integer ("4360\n</parameter").
+FUNC_RE = re.compile(r"<function=([^>\n]+)>(.*?)</function>", re.S)
 PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?(?:</parameter>|(?=<parameter=)|$)", re.S)
+_DANGLING_TAG_RE = re.compile(r"\s*</(?:parameter|function|tool_call)?>?\s*$")
 
 
 def _call(name, args):
@@ -44,6 +47,7 @@ def parse_xml(text, tools):
         args = {}
         for p, raw in PARAM_RE.findall(body):
             p = p.strip()
+            raw = _DANGLING_TAG_RE.sub("", raw)
             spec = props.get(p)
             typ = spec.get("type") if isinstance(spec, dict) else None
             val = raw

@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 from unittest import mock
 
 from assistant import prompts, service
@@ -756,3 +757,45 @@ class TestConversation(unittest.TestCase):
         self.assertEqual(msgs[-2]["role"], "assistant")                  # the newest turn is the one kept
         with self.assertRaisesRegex(prompts.PromptError, "history"):
             prompts.build({"task": "ask", "question": "q", "page": {"text": "p"}, "history": "nope"}, 8192, 512)
+
+
+class TestSharedChats(unittest.TestCase):
+    """Browser extension <-> LLMBar/sessions/*.jsonl shared history endpoints."""
+
+    def test_save_list_rename_and_delete_shared_chats(self):
+        sdir = tempfile.mkdtemp()
+        with mock.patch.dict(os.environ, {"LLM_SESSIONS_DIR": sdir}):
+            eng = FakeEngine(["ok"])
+            ctl = FakeControl(eng)
+            a = service.Assistant(ctl)
+            srv = service.Server(a, TOKEN, port=0)
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+
+            def call_api(method, path, body=None):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    method=method,
+                    data=json.dumps(body).encode() if body is not None else None,
+                    headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return json.load(r)
+
+            call_api("POST", "/v1/assistant/chats/save", {
+                "conv": {"id": "ext-chat-1", "title": "Page summary", "host": "example.com",
+                         "url": "https://example.com", "updated": 1700000000000,
+                         "turns": [{"q": "summarize", "a": "Summary text"}]}
+            })
+            listed = call_api("GET", "/v1/assistant/chats")["chats"]
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(listed[0]["id"], "ext-chat-1")
+            self.assertEqual(listed[0]["turns"], [{"q": "summarize", "a": "Summary text"}])
+
+            call_api("POST", "/v1/assistant/chats/rename", {"id": "ext-chat-1", "title": "Renamed from ext"})
+            listed = call_api("GET", "/v1/assistant/chats")["chats"]
+            self.assertEqual(listed[0]["title"], "Renamed from ext")
+
+            call_api("POST", "/v1/assistant/chats/delete", {"id": "ext-chat-1"})
+            self.assertEqual(call_api("GET", "/v1/assistant/chats")["chats"], [])

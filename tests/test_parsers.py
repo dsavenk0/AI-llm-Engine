@@ -137,6 +137,16 @@ class TestEndToEndWithTheOutputParser(unittest.TestCase):
         weird = parsers.parse_json('<tool_call>{"name": "f", "arguments": "not json"}</tool_call>', None)
         self.assertEqual(json.loads(weird[0]["function"]["arguments"]), {"input": "not json"})
 
+    def test_cut_off_xml_tool_call_is_discarded(self):
+        # Generation cut off mid-tool-call (no </function>) must be discarded instead of executing half-parsed args.
+        self.assertEqual(parsers.parse_xml("<tool_call><function=read_file><parameter=path>packages/pine", TOOLS), [])
+        self.assertEqual(parsers.parse_xml("<tool_call><function=list_dir><parameter=path>.\n</", TOOLS), [])
+        # A closed call with a slightly malformed closing parameter tag before </function> cleans the trailing tag.
+        tools = [{"function": {"name": "read_file", "parameters": {"properties": {"end": {"type": "integer"}}}}}]
+        calls = parsers.parse_xml("<tool_call><function=read_file><parameter=end>4360\n</parameter</function></tool_call>", tools)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"end": 4360})
+
 
 if __name__ == "__main__":
     unittest.main()

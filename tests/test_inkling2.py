@@ -19,6 +19,10 @@ import mlx.nn as nn  # noqa: E402
 from mlx.utils import tree_flatten, tree_unflatten  # noqa: E402
 
 from engine import inkling2  # noqa: E402
+try:
+    import mlx_lm  # noqa: F401,E402
+except ImportError:
+    raise unittest.SkipTest("mlx-lm is optional and not installed")
 from engine.inkling2 import kernels, layers, switch  # noqa: E402
 
 CONFIG = {

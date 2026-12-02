@@ -106,9 +106,11 @@ RUNS = {}
 
 
 MODES = ("manual", "edit", "plan", "auto")
-PLAN_NOTE = (" You are in plan mode: explore with the read-only tools, then answer with a short numbered plan — the "
-             "files to change, what changes in each, how to check it. Do not try to edit or run anything; the user "
-             "switches the mode when the plan is approved.")
+PLAN_NOTE = (" You are in plan mode: first explore the relevant files briefly with the read-only tools. "
+             "If any implementation detail or choice is unclear, call ask_user with 2-4 concrete options so the user "
+             "can clarify via a dialog before you finalize the plan. Then answer with a structured Markdown plan "
+             "(goal, files to change, numbered steps, how to verify) — it will be saved to .llm/plan.md and shown "
+             "for the user's approval before any edits or commands run. Do not try to edit or run anything yet.")
 PLAN_BLOCKED = ("edit_file", "write_file", "run", "save_skill", "delete_skill", "server_start", "server_stop",
                 "browser_act")
 # commands that only read or check: Auto mode runs these without asking (anything else, or anything the
@@ -440,16 +442,54 @@ class Tools:
     # ---- tool implementations; each returns the text handed back to the model
     def list_dir(self, path=".", pattern=None, **_):
         base = self.P.resolve(path)
-        out = []
-        for d, dirs, files in os.walk(base):
-            dirs[:] = sorted(x for x in dirs if x not in self.P.skip and not x.startswith("."))
-            for f in sorted(files):
-                if self.P.escapes(os.path.join(d, f)):
+        if pattern:
+            out = []
+            for d, dirs, files in os.walk(base):
+                dirs[:] = sorted(x for x in dirs if x not in self.P.skip and not x.startswith("."))
+                for f in sorted(files):
+                    if self.P.escapes(os.path.join(d, f)):
+                        continue
+                    if fnmatch.fnmatch(f, pattern):
+                        out.append(self.P.rel(os.path.join(d, f)))
+                        if len(out) >= 200:
+                            return "\n".join(out) + "\n…"
+            return "\n".join(out) or "(empty)"
+        # Breadth-first (top-level entries first, then at most 20 items per subdirectory) so a deep directory
+        # such as build/ can never crowd out packages/ and sibling folders.
+        def _children(folder):
+            try:
+                names = sorted(os.listdir(folder))
+            except OSError:
+                return [], []
+            sub_dirs, sub_files = [], []
+            for name in names:
+                if name in self.P.skip or name.startswith("."):
                     continue
-                if not pattern or fnmatch.fnmatch(f, pattern):
-                    out.append(self.P.rel(os.path.join(d, f)))
-                    if len(out) >= 300:
-                        return "\n".join(out) + "\n…"
+                full = os.path.join(folder, name)
+                if self.P.escapes(full):
+                    continue
+                if os.path.isdir(full):
+                    sub_dirs.append(full)
+                else:
+                    sub_files.append(full)
+            return sub_dirs, sub_files
+
+        top_dirs, top_files = _children(base)
+        out = [self.P.rel(d) + "/" for d in top_dirs] + [self.P.rel(f) for f in top_files]
+        for d in top_dirs:
+            if len(out) >= 150:
+                out.append("…")
+                break
+            sub_dirs, sub_files = _children(d)
+            entries = [self.P.rel(sd) + "/" for sd in sub_dirs] + [self.P.rel(sf) for sf in sub_files]
+            if len(entries) > 20:
+                out.extend(entries[:20])
+                out.append(f"… ({len(entries) - 20} more in {self.P.rel(d)}/)")
+            else:
+                out.extend(entries)
+            if len(out) >= 150:
+                out = out[:150] + ["…"]
+                break
         return "\n".join(out) or "(empty)"
 
     def read_file(self, path, start=None, end=None, **_):
@@ -466,11 +506,54 @@ class Tools:
         if b"\x00" in raw[:8192]:
             return "(binary file)"
         lines = raw.decode("utf-8", errors="replace").splitlines()
-        s, e = max(1, int(start or 1)), min(len(lines), int(end or len(lines)))
-        return "\n".join(f"{i:5d}  {lines[i - 1]}" for i in range(s, e + 1)) or "(empty file)"
+        if not lines:
+            return "(empty file)"
+        def _parse_line_no(v, default):
+            if v is None or v == "":
+                return default
+            if isinstance(v, int):
+                return v
+            m = re.match(r"^\s*(\d+)", str(v))
+            if not m:
+                raise ValueError(f"line number must be an integer, got {v!r}")
+            return int(m.group(1))
+        s = max(1, _parse_line_no(start, 1))
+        auto_capped = False
+        if end is None or end == "":
+            if start is None and len(lines) > 250:
+                e = 250
+                auto_capped = True
+            elif len(lines) - s + 1 > 400:
+                e = min(len(lines), s + 399)
+                auto_capped = True
+            else:
+                e = len(lines)
+        else:
+            e = min(len(lines), _parse_line_no(end, len(lines)))
+        body = "\n".join(f"{i:5d}  {lines[i - 1]}" for i in range(s, e + 1)) or "(empty range)"
+        if auto_capped:
+            body += f"\n… [showing lines {s}–{e} of {len(lines)}; pass start/end to read another range]"
+        return body
 
     def search(self, pattern, path=".", glob=None, **_):
-        return "\n".join(self.P.search(pattern, path, glob, limit=200)) or "(no matches)"
+        hits = self.P.search_hits(pattern, path, glob, limit=200)
+        if not hits:
+            return "(no matches)"
+        out, per_file, omitted = [], {}, {}
+        for p, n, text in hits:
+            seen = per_file.get(p, 0)
+            if seen < 10:
+                out.append(f"{p}:{n}: {text}")
+                per_file[p] = seen + 1
+                if len(out) >= 80:
+                    break
+            else:
+                omitted[p] = omitted.get(p, 0) + 1
+        for p, cnt in omitted.items():
+            out.append(f"… (+{cnt} more in {p}; narrow pattern or use read_file)")
+        if len(hits) >= 200 or len(out) >= 80:
+            out.append("… (search capped — refine pattern or path)")
+        return "\n".join(out)
 
     def edit_file(self, path, old, new, _call_id="", **_):
         full = self.P.resolve(path)
@@ -621,7 +704,19 @@ class Tools:
             return f"error: bad arguments: {e}"
         except OSError as e:                         # some carry nothing but the path: say what it means
             from harness import guard
-            return f"error: {guard.explain(e, args.get('path', ''))}"
+            msg = guard.explain(e, args.get("path", ""))
+            if isinstance(e, FileNotFoundError) and args.get("path"):
+                parent = os.path.dirname(str(args["path"]).strip().rstrip("/")) or "."
+                try:
+                    pfull = self.P.resolve(parent)
+                    if os.path.isdir(pfull):
+                        names = sorted(x for x in os.listdir(pfull)
+                                       if x not in self.P.skip and not x.startswith("."))[:25]
+                        if names:
+                            msg += f"\nReal entries in {parent}/: " + ", ".join(names)
+                except OSError:
+                    pass
+            return f"error: {msg}"
         except (ValueError, re.error) as e:
             return f"error: {e}"
         return out if len(out) <= MAX_TOOL_OUTPUT else out[:MAX_TOOL_OUTPUT] + f"\n… [truncated, {len(out)} chars]"
@@ -723,6 +818,8 @@ def _stream_chat(engine_port, messages, think, run, tools=None, effort=None):
                         slot["function"]["arguments"] += fn["arguments"]
                 if ch.get("stop_reason") == "repetition":     # the engine cut a runaway loop — say why
                     yield "note", "The model was repeating itself, so the answer was stopped."
+                if ch.get("finish_reason") == "length":
+                    yield "truncated", True
     finally:
         r.close()
     if indexed_calls:
@@ -854,6 +951,85 @@ def _echo_nudge(messages, previous):
     return out
 
 
+def _msg_chars(m):
+    c = m.get("content")
+    if isinstance(c, str):
+        return len(c)
+    if isinstance(c, list):
+        return sum(len(p.get("text", "")) if p.get("type") == "text" else 200 for p in c if isinstance(p, dict))
+    return 0
+
+
+def _prune_old_tool_outputs(convo, budget_chars=32000, keep_recent=2):
+    """Trim bulky older tool results only when total conversation size exceeds `budget_chars`."""
+    total = sum(_msg_chars(m) for m in convo)
+    if total <= budget_chars:
+        return
+    tool_idxs = [i for i, m in enumerate(convo) if m.get("role") == "tool"]
+    candidates = tool_idxs[:-keep_recent] if keep_recent > 0 else tool_idxs
+    for i in candidates:
+        if total <= budget_chars:
+            break
+        c = convo[i].get("content")
+        if isinstance(c, str) and len(c) > 1000:
+            first_line = c.split("\n", 1)[0][:160]
+            trimmed = f"{first_line}\n… [trimmed earlier tool output to save RAM/context — re-read if needed]"
+            total -= len(c) - len(trimmed)
+            convo[i]["content"] = trimmed
+
+
+def _offer_raise_ram_limit(engine_port, run, emit, step, err_text):
+    """Ask the user in-chat whether to raise the local engine's RAM limit; if yes, update it and return True."""
+    ep = as_endpoint(engine_port)
+    if ep.remote:
+        return False
+    cur_limit = 0.88
+    try:
+        with urllib.request.urlopen(urllib.request.Request(ep.health_url, headers=ep.headers()), timeout=2) as r:
+            val = json.load(r).get("mem_limit")
+            if isinstance(val, (int, float)) and 0.5 <= float(val) <= 1.0:
+                cur_limit = float(val)
+    except Exception:
+        pass
+    cur_pct = int(round(cur_limit * 100))
+    if cur_pct >= 99:
+        return False
+    deltas = (2, 4) if cur_pct >= 92 else (4, 8)
+    choices = sorted({min(99, cur_pct + d) for d in deltas} - {cur_pct})
+    if not choices:
+        return False
+    qid = f"ram_{step}"
+    emit({
+        "type": "question",
+        "id": qid,
+        "question": f"{err_text}\nRaise the system RAM limit (currently {cur_pct}%) and continue?",
+        "options": [f"Raise to {p}% and continue" for p in choices] + ["Keep limit and stop"],
+    })
+    ans = run.wait("question:" + qid)
+    if run.cancelled or not ans:
+        return False
+    m = re.search(r"(\d{2})\s*%", str(ans.get("text") or ""))
+    if not m:
+        return False
+    pct = int(m.group(1))
+    if not (cur_pct < pct <= 99):
+        return False
+    url = ep.health_url.rsplit("/health", 1)[0] + "/v1/memory/limit"
+    req = urllib.request.Request(
+        url,
+        method="POST",
+        data=json.dumps({"limit": round(pct / 100.0, 2)}).encode(),
+        headers={"Content-Type": "application/json", **ep.headers()},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            r.read()
+    except Exception:
+        return False
+    emit({"type": "note", "text": f"RAM limit raised to {pct}% — retrying."})
+    return True
+
+
 def connect_mcp(project):
     """Connect the enabled MCP servers of the *workspace* `.llm/mcp.json` (what the MCP panel manages), with
     the project as their working directory so their tools act on this code. Returns ([Server…], {name: error});
@@ -903,6 +1079,11 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
             system_extra = skills.system_block(project.root) + system_extra
         except Exception:
             pass
+        try:
+            from harness import memory as _mem
+            system_extra = _mem.plan_block(project.root) + system_extra
+        except Exception:
+            pass
         system = {"role": "system",
                   "content": system_prompt(os.path.basename(project.root), system_extra, web, tools.mode,
                                            browser=tools.browser is not None)}
@@ -918,30 +1099,44 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
     limit, step = MAX_STEPS, -1
     while step + 1 < limit:
         step += 1
+        _prune_old_tool_outputs(convo)
         content, calls, held = [], [], []
+        truncated = False
         guard = check_echo and retries < 2
-        for kind, value in _stream_chat(engine_port, convo, think, run, [] if lite else tools.schemas(), effort):
-            if kind == "calls":
-                calls = value
-                continue
-            if kind == "note":
-                emit({"type": "note", "text": value})
-                continue
-            if kind == "content":
-                content.append(value)
-                if guard:
-                    # hold the text back while it is still a prefix of the previous answer: an echo is never shown
-                    text = "".join(content).strip()
-                    if previous.startswith(text) and len(text) < len(previous) + 1:
-                        held.append(value)
-                        continue
-                    guard = False
-                    for h in held:
-                        emit({"type": "delta", "text": h})
-                    held = []
-                    emit({"type": "delta", "text": value})
+        try:
+            for kind, value in _stream_chat(engine_port, convo, think, run, [] if lite else tools.schemas(), effort):
+                if kind == "calls":
+                    calls = value
                     continue
-            emit({"type": "delta" if kind == "content" else "reasoning", "text": value})
+                if kind == "truncated":
+                    truncated = True
+                    continue
+                if kind == "note":
+                    emit({"type": "note", "text": value})
+                    continue
+                if kind == "content":
+                    content.append(value)
+                    if guard:
+                        # hold the text back while it is still a prefix of the previous answer: an echo is never shown
+                        text = "".join(content).strip()
+                        if previous.startswith(text) and len(text) < len(previous) + 1:
+                            held.append(value)
+                            continue
+                        guard = False
+                        for h in held:
+                            emit({"type": "delta", "text": h})
+                        held = []
+                        emit({"type": "delta", "text": value})
+                        continue
+                emit({"type": "delta" if kind == "content" else "reasoning", "text": value})
+        except RuntimeError as e:
+            low = str(e).lower()
+            if ("not enough free ram" in low or ("ram" in low and "limit" in low)) and _offer_raise_ram_limit(
+                engine_port, run, emit, step, str(e)
+            ):
+                step -= 1
+                continue
+            raise
         if run.cancelled:
             return True
         if guard and held:
@@ -964,8 +1159,14 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
             # in this same run instead of making the user switch modes and type a new message.
             if tools.mode == "plan" and not plan_asked and msg["content"].strip():
                 plan_asked = True
+                try:
+                    from harness import memory as _mem
+                    if _mem.save_plan(project.root, msg["content"]):
+                        emit({"type": "note", "text": "Plan saved to .llm/plan.md"})
+                except Exception:
+                    pass
                 pid = f"plan_{step}"
-                emit({"type": "approval", "id": pid, "kind": "plan", "new": msg["content"]})
+                emit({"type": "approval", "id": pid, "kind": "plan", "path": ".llm/plan.md", "new": msg["content"]})
                 ans = run.wait("approval:" + pid)
                 if run.cancelled:
                     return True
@@ -981,6 +1182,15 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
                     nudges = 0
                     emit({"type": "note", "text": "Plan approved — continuing with edits."})
                     continue
+            # If the engine hit the output/RAM token limit and cut off the reply (e.g. RAM guard capped output to
+            # 16 tokens mid-tool-call), offer to raise the limit in-chat before stopping.
+            if truncated and not calls:
+                if _offer_raise_ram_limit(engine_port, run, emit, step, "Output was cut off by the RAM/token limit."):
+                    step -= 1
+                    continue
+                emit({"type": "error", "message": "Output was cut off by the token/RAM limit (a tool call could not "
+                                                  "finish). Compact the chat, close other apps, or switch to a smaller model."})
+                return False
             # Local models often announce their next tool action ('Перечитаю скрипт:', 'Обновлю функцию:')
             # and stop without emitting a tool_call. Nudge them automatically instead of stranding the user.
             if (not lite and tools.mode != "plan" and nudges < MAX_NUDGES
@@ -1006,8 +1216,16 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
                 args = {}
             if not isinstance(args, dict):
                 args = {}
+            shown_args = {k: _short(str(v), 120) for k, v in args.items() if k not in ("content", "old", "new")}
+            if name == "edit_file":
+                old_n = len(str(args.get("old") or "").splitlines())
+                new_n = len(str(args.get("new") or "").splitlines())
+                shown_args["changes"] = f"+{new_n}/-{old_n} lines"
+            elif name == "write_file":
+                cnt = len(str(args.get("content") or "").splitlines())
+                shown_args["changes"] = f"{cnt} lines"
             emit({"type": "tool", "id": c["id"], "name": name, "category": CATEGORY.get(name, "other"),
-                  "args": {k: _short(str(v)) for k, v in args.items() if k not in ("content", "old", "new")}})
+                  "args": shown_args})
             key = loopguard.call_key(name, args)
             if loopguard.same_calls(recent, key):
                 for rest in msg["tool_calls"][msg["tool_calls"].index(c):]:
@@ -1034,6 +1252,9 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
                 result += loopguard.Failures.note(name, fails.key[1], streak)
             emit({"type": "tool_result", "id": c["id"], "name": name, "ok": not result.startswith("error:"),
                   "summary": _short(result.split("\n", 1)[0], 160)})
+            if tools.mode == "plan" and not plan_asked and step >= 7:
+                result += ("\n\n[You have explored enough — stop calling exploration tools and present your concise "
+                           "numbered plan now so the user can approve it and editing can begin.]")
             convo.append({"role": "tool", "tool_call_id": c["id"], "content": result})
             if name in tools.browser_tools:
                 limit = max(limit, MAX_STEPS_BROWSER)

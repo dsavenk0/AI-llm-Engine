@@ -97,14 +97,20 @@ final class ChatStore: ObservableObject {
     private var runStartIndex = 0         // where the active run's items begin, for `planPhase` below
     private var runStartedAt: Date?
     private var statusTask: Task<Void, Never>?
-    @Published var think = false
-    @Published var effort: String?        // nil = the model's own default level
+    @Published var think: Bool {
+        didSet { UserDefaults.standard.set(think, forKey: "agentThink") }
+    }
+    @Published var effort: String? {      // nil = the model's own default level
+        didSet { UserDefaults.standard.set(effort, forKey: "agentEffort") }
+    }
     @Published var mode: AgentMode {
         didSet { UserDefaults.standard.set(mode.rawValue, forKey: "agentMode") }
     }
     var autoEdit: Bool { mode.autoEdit }
     @Published var web = false            // the globe: web search and page reading for the agent, off by default
+    @Published var queuedMessages: [String] = []
     private var runID: String?
+    private var runGen = 0
     private var task: Task<Void, Never>?
     private var file: URL?
     private var rootPath = ""
@@ -112,6 +118,8 @@ final class ChatStore: ObservableObject {
 
     init(ws: Workspace) {
         self.ws = ws
+        think = UserDefaults.standard.object(forKey: "agentThink") as? Bool ?? false
+        effort = UserDefaults.standard.string(forKey: "agentEffort")
         mode = AgentMode.fromSaved(UserDefaults.standard.string(forKey: "agentMode"))
     }
 
@@ -579,15 +587,57 @@ final class ChatStore: ObservableObject {
         switch lastActivityKind {
         case "reasoning": return (L("Thinking…", "Думаю…"), nil)
         case "delta": return (L("Generating…", "Генерирую…"), nil)
-        default: return (L("Waiting for model…", "Ожидание модели…"), nil)
+        default:
+            if ws.engine?.busy == true {
+                return (L("Model is working…", "Модель генерирует…"), nil)
+            }
+            return (L("Waiting for model…", "Ожидание модели…"), nil)
         }
+    }
+
+    // MARK: queue & forced send
+
+    /// Queues a message to be sent automatically as soon as the current turn finishes.
+    func enqueue(_ text: String) {
+        let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else { return }
+        if !busy { send(prompt); return }
+        queuedMessages.append(prompt)
+    }
+
+    func removeQueued(at index: Int) {
+        guard queuedMessages.indices.contains(index) else { return }
+        queuedMessages.remove(at: index)
+    }
+
+    /// Interrupts the current turn immediately and sends `text` right now.
+    func sendNow(_ text: String) {
+        let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else { return }
+        if !busy { send(prompt); return }
+        runGen += 1
+        task?.cancel()
+        task = nil
+        stopStatusPolling()
+        runID = nil
+        ws.preview.driven = false
+        busy = false
+        send(prompt)
+    }
+
+    /// Force-sends a previously queued message at `index`, cancelling the current turn.
+    func sendQueuedNow(at index: Int) {
+        guard queuedMessages.indices.contains(index) else { return }
+        let prompt = queuedMessages.remove(at: index)
+        sendNow(prompt)
     }
 
     // MARK: sending
 
     func send(_ text: String) {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty, !busy else { return }
+        guard !prompt.isEmpty else { return }
+        if busy { enqueue(prompt); return }
         var attached = ws.attachments
         let inline = ws.inline, pictures = ws.pictures
         // "check this code" with nothing attached: the open file goes along (a small, writable one, only to the
@@ -620,14 +670,25 @@ final class ChatStore: ObservableObject {
         // what the person is looking at: "check this code" means the open file (and where the cursor is)
         let active: [String: Any]? = ws.active.map { ["file": $0.path, "line": ws.cursor.0] }
         runStartIndex = current?.items.count ?? 0
+        runGen += 1
+        let myGen = runGen
         busy = true
         startStatusPolling()
-        task = Task { await self.run(history: history, attached: attached, inline: inline, pictures: pictures, active: active) }
+        task = Task { await self.run(gen: myGen, history: history, attached: attached, inline: inline, pictures: pictures, active: active) }
     }
 
-    private func run(history: [[String: String]], attached: [String], inline: [InlineFile], pictures: [Picture],
+    private func run(gen: Int, history: [[String: String]], attached: [String], inline: [InlineFile], pictures: [Picture],
                      active: [String: Any]? = nil) async {
-        defer { busy = false; stopStatusPolling(); runID = nil; ws.preview.driven = false; save() }
+        var wasCancelled = false
+        defer {
+            if gen == runGen {
+                busy = false; stopStatusPolling(); runID = nil; ws.preview.driven = false; save()
+                if !wasCancelled, !queuedMessages.isEmpty {
+                    let next = queuedMessages.removeFirst()
+                    send(next)
+                }
+            }
+        }
         // nil unless this chat ticked libraries or has files of its own: then the request is what it always was
         let knowledge = currentID.flatMap { id in current?.knowledgeChoice.requestField(chatID: id.uuidString) }
         do {
@@ -638,15 +699,27 @@ final class ChatStore: ObservableObject {
                                           mode: mode.rawValue, effort: think ? effort : nil, active: active,
                                           knowledge: knowledge)
             for try await ev in stream {
+                guard gen == runGen else { wasCancelled = true; return }
                 apply(ev)
             }
         } catch is CancellationError {
+            wasCancelled = true
         } catch {
-            if !Task.isCancelled { mutate { $0.items.append(ChatItem(kind: .error, text: error.localizedDescription)) } }
+            if gen == runGen, !Task.isCancelled { mutate { $0.items.append(ChatItem(kind: .error, text: error.localizedDescription)) } }
+            else { wasCancelled = true }
         }
     }
 
-    func stop() { task?.cancel() }
+    func stop() {
+        runGen += 1
+        task?.cancel()
+        task = nil
+        busy = false
+        stopStatusPolling()
+        runID = nil
+        ws.preview.driven = false
+        save()
+    }
 
     /// A short Plan Mode phase label for the composer, purely derived from this run's own items — no new
     /// backend signal for Research/Analysis/Planning (they're the existing activity/reasoning/text events,
@@ -678,10 +751,12 @@ final class ChatStore: ObservableObject {
         mutate { s in if i + 1 < s.items.count { s.items.removeSubrange((i + 1)...) } }
         save()
         runStartIndex = current?.items.count ?? 0
+        runGen += 1
+        let myGen = runGen
         busy = true
         startStatusPolling()
         let history = plainHistory()
-        task = Task { await self.run(history: history, attached: [], inline: [], pictures: [], active: nil) }
+        task = Task { await self.run(gen: myGen, history: history, attached: [], inline: [], pictures: [], active: nil) }
     }
 
     /// One web-research step in the person's language: what is being done and on what.
@@ -697,6 +772,54 @@ final class ChatStore: ObservableObject {
             return L("Web research: \(read) pages read, \(found) sources found", "Поиск в интернете: прочитано страниц — \(read), найдено источников — \(found)") + tail
         default: return L("Web research", "Поиск в интернете") + d
         }
+    }
+
+    /// Deterministic, readable one-line summary for an expanded tool step (never random dict key order).
+    static func formatToolStep(name: String, args: [String: String]) -> String {
+        func clip(_ s: String, _ limit: Int = 120) -> String {
+            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.count <= limit ? t : String(t.prefix(limit)) + "…"
+        }
+        switch name {
+        case "read_file":
+            guard let p = args["path"], !p.isEmpty else { break }
+            let start = args["start"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let end = args["end"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !start.isEmpty && !end.isEmpty { return "\(name): \(clip(p)) (L\(start)–\(end))" }
+            if !start.isEmpty { return "\(name): \(clip(p)) (from L\(start))" }
+            if !end.isEmpty { return "\(name): \(clip(p)) (to L\(end))" }
+            return "\(name): \(clip(p))"
+        case "edit_file", "write_file":
+            guard let p = args["path"], !p.isEmpty else { break }
+            let ch = args["changes"].map { " (\($0))" } ?? ""
+            return "\(name): \(clip(p))\(ch)"
+        case "list_dir":
+            let p = args["path"] ?? "."
+            let pat = args["pattern"].flatMap { $0.isEmpty ? nil : " [\($0)]" } ?? ""
+            return "\(name): \(clip(p))\(pat)"
+        case "search":
+            guard let pat = args["pattern"], !pat.isEmpty else { break }
+            let inPath = args["path"].flatMap { $0.isEmpty || $0 == "." ? nil : " in \($0)" } ?? ""
+            let gl = args["glob"].flatMap { $0.isEmpty ? nil : " (\($0))" } ?? ""
+            return "\(name): \"\(clip(pat, 60))\"\(inPath)\(gl)"
+        case "run":
+            if let cmd = args["command"], !cmd.isEmpty { return "\(name): \(clip(cmd))" }
+        case "web_search", "web_research":
+            if let q = args["query"], !q.isEmpty { return "\(name): \(clip(q))" }
+        case "web_fetch", "browser_open":
+            if let u = args["url"], !u.isEmpty { return "\(name): \(clip(u))" }
+        default:
+            break
+        }
+        let preferred = ["path", "command", "query", "url", "pattern", "name"]
+        for k in preferred {
+            if let v = args[k], !v.isEmpty { return "\(name): \(clip(v))" }
+        }
+        let rest = args.keys.sorted().compactMap { k -> String? in
+            guard let v = args[k], !v.isEmpty else { return nil }
+            return "\(k)=\(clip(v, 40))"
+        }.joined(separator: ", ")
+        return rest.isEmpty ? name : "\(name): \(clip(rest))"
     }
 
     private func apply(_ ev: AgentEvent) {
@@ -735,8 +858,7 @@ final class ChatStore: ObservableObject {
                 if !lastIs(.activity) { s.items.append(ChatItem(kind: .activity)) }
                 let n = s.items.count - 1
                 s.items[n].counts.add(category: category)
-                let detail = args.values.first.map { String($0.prefix(60)) } ?? ""
-                s.items[n].steps.append(detail.isEmpty ? name : "\(name): \(detail)")
+                s.items[n].steps.append(Self.formatToolStep(name: name, args: args))
                 if name == "generate_image", !s.items.contains(where: { $0.imageState?.callID == id }) {
                     let prompt = args["prompt"] ?? ""
                     s.items.append(ChatItem(kind: .image, text: prompt,
@@ -889,28 +1011,117 @@ struct ChatSwitcher: View {
     }
 }
 
+private struct EndMaxYKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
 struct ChatModuleView: View {
     @ObservedObject var ws: Workspace
     @ObservedObject var store: ChatStore
     var showSwitcher = false
+    @State private var viewportHeight: CGFloat = 0
+    @State private var atBottom = true
+    @State private var dismissedQuestionIDs: Set<UUID> = []
+
+    private var pendingQuestion: ChatItem? {
+        store.items.last { $0.kind == .question && $0.resolved == nil && $0.question != nil && !dismissedQuestionIDs.contains($0.id) }
+    }
+
+    private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool = false) {
+        if animated {
+            withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo("end", anchor: .bottom) }
+        } else {
+            proxy.scrollTo("end", anchor: .bottom)
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             if showSwitcher { ChatSwitcher(store: store); Divider() }
             ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        if store.items.isEmpty { EmptyChat() }
-                        ForEach(store.items) { item in ChatItemView(item: item, ws: ws, store: store).id(item.id) }
-                        if store.busy { LiveStatusRow(ws: ws, store: store) }
-                        Color.clear.frame(height: 1).id("end")
-                    }.padding(12)
+                ZStack(alignment: .bottomTrailing) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 10) {
+                            if store.items.isEmpty { EmptyChat() }
+                            ForEach(store.items) { item in ChatItemView(item: item, ws: ws, store: store).id(item.id) }
+                            if store.busy { LiveStatusRow(ws: ws, store: store) }
+                            Color.clear.frame(height: 1).id("end")
+                                .background(GeometryReader { g in
+                                    Color.clear.preference(key: EndMaxYKey.self, value: g.frame(in: .named("chatScroll")).maxY)
+                                })
+                        }.padding(12)
+                    }
+                    .coordinateSpace(name: "chatScroll")
+                    .background(GeometryReader { g in
+                        Color.clear
+                            .onAppear {
+                                let h = g.size.height
+                                if abs(h - viewportHeight) > 1 { DispatchQueue.main.async { viewportHeight = h } }
+                            }
+                            .onChange(of: g.size.height) { h in
+                                if abs(h - viewportHeight) > 1 { DispatchQueue.main.async { viewportHeight = h } }
+                            }
+                    })
+                    .onPreferenceChange(EndMaxYKey.self) { endY in
+                        guard viewportHeight > 0 else { return }
+                        let nearBottom = endY <= viewportHeight + 60
+                        if nearBottom != atBottom {
+                            DispatchQueue.main.async { atBottom = nearBottom }
+                        }
+                    }
+                    .onAppear {
+                        DispatchQueue.main.async { scrollToBottom(proxy) }
+                    }
+                    .onChange(of: store.currentID) { _ in
+                        atBottom = true
+                        DispatchQueue.main.async { scrollToBottom(proxy) }
+                    }
+                    .onChange(of: store.items.count) { _ in
+                        if atBottom { DispatchQueue.main.async { scrollToBottom(proxy) } }
+                    }
+                    .onChange(of: store.items.last?.text) { _ in
+                        if atBottom { scrollToBottom(proxy) }
+                    }
+                    .onChange(of: store.items.last?.steps.count) { _ in
+                        if atBottom { scrollToBottom(proxy) }
+                    }
+                    .onChange(of: store.busy) { busy in
+                        if atBottom && busy { DispatchQueue.main.async { scrollToBottom(proxy) } }
+                    }
+
+                    if !atBottom && !store.items.isEmpty {
+                        Button {
+                            atBottom = true
+                            scrollToBottom(proxy, animated: true)
+                        } label: {
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(.primary)
+                                .frame(width: 32, height: 32)
+                                .background(Palette.panel.opacity(0.94), in: Circle())
+                                .overlay(Circle().stroke(Palette.hairline, lineWidth: 1))
+                                .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 14)
+                        .padding(.bottom, 12)
+                        .help(L("Scroll to bottom", "Прокрутить вниз"))
+                    }
                 }
-                .onChange(of: store.items.last?.text) { _ in proxy.scrollTo("end") }
-                .onChange(of: store.items.count) { _ in proxy.scrollTo("end") }
             }
             Divider()
             Composer(ws: ws, store: store, draft: $ws.draft)
+        }
+        .sheet(item: Binding(
+            get: { pendingQuestion },
+            set: { if $0 == nil, let id = pendingQuestion?.id { dismissedQuestionIDs.insert(id) } }
+        )) { item in
+            if let q = item.question {
+                QuestionDialogSheet(item: item, q: q, store: store) {
+                    dismissedQuestionIDs.insert(item.id)
+                }
+            }
         }
     }
 }
@@ -932,19 +1143,57 @@ struct ChatItemView: View {
     @ObservedObject var store: ChatStore
     @State private var showSteps = false
 
+    private func replyTo(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let clipped = trimmed.count > 600 ? String(trimmed.prefix(600)) + "…" : trimmed
+        let quoted = clipped.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { "> \($0)" }
+            .joined(separator: "\n") + "\n\n"
+        let current = ws.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        ws.draft = current.isEmpty ? quoted : quoted + ws.draft
+        ws.onAsk?()
+    }
+
     var body: some View {
         switch item.kind {
         case .user:
-            VStack(alignment: .leading, spacing: 4) {
-                Text(item.text).textSelection(.enabled)
-                if !item.attached.isEmpty {
-                    Label(item.attached.map(PathTools.displayName).joined(separator: ", "), systemImage: "paperclip")
-                        .font(.caption).foregroundColor(.secondary)
+            HStack(alignment: .top, spacing: 6) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(item.text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                    if !item.attached.isEmpty {
+                        Label(item.attached.map(PathTools.displayName).joined(separator: ", "), systemImage: "paperclip")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
+                }
+                HStack(spacing: 2) {
+                    CopyButton(text: item.text)
+                    Button { replyTo(item.text) } label: {
+                        Image(systemName: "arrowshape.turn.up.left")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                            .frame(minWidth: 24, minHeight: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(L("Reply", "Ответить"))
                 }
             }
             .padding(10).frame(maxWidth: .infinity, alignment: .leading)
             .background(Palette.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
             .overlay(alignment: .leading) { RoundedRectangle(cornerRadius: 1).fill(Palette.accent).frame(width: 3).padding(.vertical, 6) }
+            .contentShape(RoundedRectangle(cornerRadius: 10))
+            .contextMenu {
+                Button { CopyButton.copy(item.text) } label: { Label(L("Copy", "Копировать"), systemImage: "doc.on.doc") }
+                Button { replyTo(item.text) } label: { Label(L("Reply", "Ответить"), systemImage: "arrowshape.turn.up.left") }
+                Button {
+                    ws.draft = item.text
+                    ws.onAsk?()
+                } label: { Label(L("Put in input", "Вставить в поле ввода"), systemImage: "text.insert") }
+            }
         case .assistant:
             VStack(alignment: .leading, spacing: 8) {
                 if !item.reasoning.isEmpty {
@@ -958,7 +1207,35 @@ struct ChatItemView: View {
                     case .code(let lang, let code, let hint): CodeBlock(lang: lang, code: code, hint: hint, ws: ws)
                     }
                 }
-            }.frame(maxWidth: .infinity, alignment: .leading)
+                if !item.text.isEmpty {
+                    HStack(spacing: 8) {
+                        CopyButton(text: item.text, labeled: true)
+                        Button { replyTo(item.text) } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrowshape.turn.up.left").font(.system(size: 11))
+                                Text(L("Reply", "Ответить")).font(.caption)
+                            }
+                            .foregroundColor(.secondary)
+                            .padding(.horizontal, 6).padding(.vertical, 3)
+                            .frame(minWidth: 24, minHeight: 22)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.top, 2)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .contextMenu {
+                if !item.text.isEmpty {
+                    Button { CopyButton.copy(item.text) } label: { Label(L("Copy", "Копировать"), systemImage: "doc.on.doc") }
+                    Button { replyTo(item.text) } label: { Label(L("Reply", "Ответить"), systemImage: "arrowshape.turn.up.left") }
+                }
+                if !item.reasoning.isEmpty {
+                    Button { CopyButton.copy(item.reasoning) } label: { Label(L("Copy reasoning", "Копировать рассуждение"), systemImage: "brain") }
+                }
+            }
         case .activity:
             VStack(alignment: .leading, spacing: 2) {
                 Button { showSteps.toggle() } label: {
@@ -969,9 +1246,23 @@ struct ChatItemView: View {
                     }
                 }.buttonStyle(.plain)
                 if showSteps {
-                    ForEach(Array(item.steps.enumerated()), id: \.offset) { _, s in
-                        Text(s).font(.system(size: 11, design: .monospaced)).foregroundColor(.secondary).lineLimit(1)
-                    }.padding(.leading, 8)
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(Array(item.steps.enumerated()), id: \.offset) { _, s in
+                            let isEdit = s.hasPrefix("edit_file:") || s.hasPrefix("write_file:")
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: Self.stepIcon(s))
+                                    .font(.system(size: 10))
+                                    .foregroundColor(isEdit ? Palette.accent : .secondary)
+                                    .frame(width: 12, alignment: .center)
+                                    .padding(.top, 2)
+                                Text(s)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(isEdit ? Palette.accent : .secondary)
+                                    .lineLimit(2)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    }.padding(.leading, 8).padding(.top, 2)
                 }
             }.font(.callout)
         case .approval:
@@ -979,12 +1270,76 @@ struct ChatItemView: View {
         case .question:
             if let q = item.question { QuestionCard(item: item, q: q, store: store) }
         case .error:
-            Label(item.text, systemImage: "exclamationmark.triangle").foregroundColor(.red).font(.callout)
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "exclamationmark.triangle").foregroundColor(.red).padding(.top, 2)
+                Text(item.text)
+                    .foregroundColor(.red)
+                    .font(.callout)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                CopyButton(text: item.text)
+            }
+            .contentShape(Rectangle())
+            .contextMenu {
+                Button { CopyButton.copy(item.text) } label: { Label(L("Copy", "Копировать"), systemImage: "doc.on.doc") }
+                Button { replyTo(item.text) } label: { Label(L("Reply", "Ответить"), systemImage: "arrowshape.turn.up.left") }
+            }
         case .image:
             GeneratedImage(item: item, ws: ws)
         case .modelSwitch:
             ModelSwitchDivider(model: item.text)
         }
+    }
+
+    private static func stepIcon(_ step: String) -> String {
+        if step.hasPrefix("read_file") { return "doc.text" }
+        if step.hasPrefix("edit_file") || step.hasPrefix("write_file") { return "pencil" }
+        if step.hasPrefix("search") { return "magnifyingglass" }
+        if step.hasPrefix("list_dir") { return "folder" }
+        if step.hasPrefix("run") { return "terminal" }
+        if step.hasPrefix("web_") || step.hasPrefix("browser_") { return "globe" }
+        return "wrench"
+    }
+}
+
+struct CopyButton: View {
+    let text: String
+    var labeled: Bool = false
+    @State private var copied = false
+    @State private var hovered = false
+
+    static func copy(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    var body: some View {
+        Button {
+            Self.copy(text)
+            copied = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 11))
+                    .foregroundColor(copied ? .green : .secondary)
+                if labeled {
+                    Text(copied ? L("Copied", "Скопировано") : L("Copy", "Копировать"))
+                        .font(.caption)
+                        .foregroundColor(copied ? .green : .secondary)
+                }
+            }
+            .padding(.horizontal, labeled ? 6 : 4)
+            .padding(.vertical, 3)
+            .frame(minWidth: 24, minHeight: 22)
+            .background(hovered ? Color.primary.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 5))
+            .opacity(copied || hovered ? 1.0 : 0.6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .help(L("Copy", "Копировать"))
     }
 }
 
@@ -1186,9 +1541,13 @@ struct MarkdownText: View {
     var body: some View {
         let opts = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         if let a = try? AttributedString(markdown: text, options: opts) {
-            Text(a).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            Text(a).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
         } else {
-            Text(text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            Text(text).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -1207,6 +1566,7 @@ struct CodeBlock: View {
                 Button(copied ? "Copied" : "Copy") {
                     NSPasteboard.general.clearContents(); NSPasteboard.general.setString(code, forType: .string)
                     copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
                 }.buttonStyle(.borderless).font(.caption)
                 Button("Apply…") { ws.pendingApply = (code, hint) }.buttonStyle(.borderless).font(.caption)
             }.padding(.horizontal, 8).padding(.vertical, 4).background(Color.primary.opacity(0.07))
@@ -1230,7 +1590,7 @@ struct QuestionCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Question").font(.caption).foregroundColor(.secondary)
-            Text(q.question).font(.headline)
+            Text(q.question).font(.headline).textSelection(.enabled)
             if let r = item.resolved {
                 Label(r, systemImage: "checkmark.circle").foregroundColor(.secondary)
             } else {
@@ -1253,6 +1613,66 @@ struct QuestionCard: View {
         }
         .padding(12).background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.12)))
+        .contextMenu {
+            Button { CopyButton.copy(q.question) } label: { Label(L("Copy", "Копировать"), systemImage: "doc.on.doc") }
+        }
+    }
+}
+
+/// Modal clarifying-question dialog presented automatically when the assistant calls `ask_user`,
+/// so implementation questions in Plan/Auto mode are easy to answer right away (dismissing keeps the inline card).
+private struct QuestionDialogSheet: View {
+    let item: ChatItem
+    let q: QuestionInfo
+    @ObservedObject var store: ChatStore
+    var onDismiss: () -> Void
+    @State private var other = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Image(systemName: "questionmark.circle.fill").foregroundColor(Palette.accent)
+                Text(L("Clarification needed", "Уточнение перед реализацией")).font(.headline)
+                Spacer()
+                Button { onDismiss() } label: { Image(systemName: "xmark.circle.fill").foregroundColor(.secondary) }
+                    .buttonStyle(.plain)
+            }
+            Text(q.question).font(.body).fixedSize(horizontal: false, vertical: true)
+            if !q.options.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(q.options.enumerated()), id: \.offset) { i, o in
+                        Button { store.answer(item, text: o) } label: {
+                            HStack(spacing: 10) {
+                                Text(["A", "B", "C", "D"][min(i, 3)])
+                                    .font(.caption.bold())
+                                    .frame(width: 22, height: 22)
+                                    .background(Palette.accent.opacity(0.18), in: RoundedRectangle(cornerRadius: 5))
+                                Text(o).multilineTextAlignment(.leading)
+                                Spacer()
+                            }
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Palette.field, in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Palette.hairline))
+                            .contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                }
+            }
+            HStack(spacing: 8) {
+                TextField(L("Your own answer…", "Свой вариант ответа…"), text: $other)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { if !other.isEmpty { store.answer(item, text: other) } }
+                Button(L("Skip", "Пропустить")) { store.answer(item, text: "") }
+                Button(L("Continue", "Продолжить")) { store.answer(item, text: other) }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Palette.accent)
+                    .disabled(other.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .keyboardShortcut(.return, modifiers: [])
+            }
+        }
+        .padding(18)
+        .frame(width: 480)
     }
 }
 
@@ -1272,6 +1692,7 @@ struct ApprovalCard: View {
             if a.isCommandLike {
                 Text(a.command ?? "").font(.system(size: 12, design: .monospaced)).padding(6)
                     .frame(maxWidth: .infinity, alignment: .leading).background(Color.black.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                    .textSelection(.enabled)
             } else if a.isPlanApproval {
                 Text(a.new ?? "").font(.system(size: 13)).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1297,6 +1718,10 @@ struct ApprovalCard: View {
         }
         .padding(12).background(Palette.yellow.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Palette.yellow.opacity(0.35)))
+        .contextMenu {
+            let copyText = a.isCommandLike ? (a.command ?? a.title) : (a.new ?? a.title)
+            Button { CopyButton.copy(copyText) } label: { Label(L("Copy", "Копировать"), systemImage: "doc.on.doc") }
+        }
     }
 }
 

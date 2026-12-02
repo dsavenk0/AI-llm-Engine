@@ -79,5 +79,9 @@ def explain(e, path=""):
 
 
 def same_calls(history, key):
-    """True when `key` would be the SAME_CALLS-th identical call in a row (history: the keys so far, oldest first)."""
-    return len(history) >= SAME_CALLS - 1 and all(k == key for k in history[-(SAME_CALLS - 1):])
+    """True when `key` would be the SAME_CALLS-th identical call in a row, or completes an A-B-A-B cycle."""
+    if len(history) >= SAME_CALLS - 1 and all(k == key for k in history[-(SAME_CALLS - 1):]):
+        return True
+    if len(history) >= 3 and history[-2] == key and history[-1] == history[-3] and history[-1] != key:
+        return True
+    return False

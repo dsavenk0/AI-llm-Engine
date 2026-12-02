@@ -70,6 +70,30 @@ export class Conversations {
     await this.store.set({ tabConversations: map });
   }
 
+  /** Merge chats pulled from the shared LLMBar/sessions store without losing local host/url metadata. */
+  async mergeRemote(remote: Conversation[]): Promise<void> {
+    if (!remote.length) return;
+    const local = await this.list();
+    const byId = new Map<string, Conversation>(local.map((c) => [c.id, c]));
+    for (const r of remote) {
+      const cur = byId.get(r.id);
+      if (!cur) {
+        byId.set(r.id, { ...r, turns: r.turns.slice(-MAX_TURNS_KEPT) });
+        continue;
+      }
+      const takeRemote = r.turns.length > cur.turns.length || (r.turns.length === cur.turns.length && r.updated > cur.updated);
+      const merged: Conversation = takeRemote ? {
+        ...r,
+        host: cur.host || r.host,
+        url: cur.url || r.url,
+        turns: r.turns.slice(-MAX_TURNS_KEPT),
+      } : cur;
+      if (r.updated > cur.updated && r.title && r.title !== "New chat") merged.title = r.title;
+      byId.set(r.id, merged);
+    }
+    await this.write([...byId.values()]);
+  }
+
   // ── which conversation each tab shows (so reopening the panel brings it back) ──
   private async tabMap(): Promise<Record<string, string>> {
     return ((await this.store.get(["tabConversations"])).tabConversations as Record<string, string> | undefined) || {};

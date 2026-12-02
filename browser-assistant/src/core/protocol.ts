@@ -81,11 +81,24 @@ export interface ServiceError {
 // What the UI pages and the in-page panel say to the background, and what it says back.
 import { AgentView, Autonomy } from "./agent-types";
 
+export interface SharedConversation {
+  id: string;
+  title: string;
+  host: string;
+  url: string;
+  updated: number;
+  turns: { q: string; a: string }[];
+}
+
 export type UiRequest =
   | { kind: "subscribe" }
   | { kind: "agent-start"; tabId: number; goal: string; autonomy?: Autonomy; see?: boolean }
   | { kind: "agent-approve" } | { kind: "agent-reject" } | { kind: "agent-cancel" } | { kind: "agent-resume" }
   | { kind: "agent-undo" } | { kind: "forget-session" }
+  | { kind: "chats-list" }
+  | { kind: "chats-save"; conv: SharedConversation }
+  | { kind: "chats-rename"; id: string; title: string }
+  | { kind: "chats-delete"; id: string }
   | { kind: "open-accessibility" }
   | { kind: "dictation-arm" } | { kind: "dictation-setup" } | { kind: "dictation-transcribe"; audio: string }
   | { kind: "agent-reply"; text: string }
@@ -112,4 +125,5 @@ export type UiEvent =
   | { kind: "dictation"; phase: "armed" | "setup" | "ready" | "done" | "error"; text?: string;
       inserted?: boolean; message?: string }
   | { kind: "tab"; tabId: number; title: string; url: string }
+  | { kind: "chats"; chats: SharedConversation[] }
   | { kind: "fatal"; message: string };

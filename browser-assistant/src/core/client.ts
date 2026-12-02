@@ -2,7 +2,7 @@
 // holds the token or talks to the service.
 
 import { Action, PageSnapshot } from "./agent-types";
-import { ChatEvent, PageContext, ServiceError, Snapshot, Task } from "./protocol";
+import { ChatEvent, PageContext, ServiceError, SharedConversation, Snapshot, Task } from "./protocol";
 import { readSse } from "./sse";
 
 export interface Settings {
@@ -124,6 +124,23 @@ export class Client {
 
   async forgetSession(session: string): Promise<void> {
     await this.post("/v1/assistant/session/forget", { session });
+  }
+
+  async listChats(): Promise<SharedConversation[]> {
+    const r = await this.get<{ chats?: SharedConversation[] }>("/v1/assistant/chats");
+    return Array.isArray(r.chats) ? r.chats : [];
+  }
+
+  async saveChat(conv: SharedConversation): Promise<void> {
+    await this.post("/v1/assistant/chats/save", { conv });
+  }
+
+  async renameChat(id: string, title: string): Promise<void> {
+    await this.post("/v1/assistant/chats/rename", { id, title });
+  }
+
+  async deleteChat(id: string): Promise<void> {
+    await this.post("/v1/assistant/chats/delete", { id });
   }
 
   async setupDictation(): Promise<{ ready: boolean }> {

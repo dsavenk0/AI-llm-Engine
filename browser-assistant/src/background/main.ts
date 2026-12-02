@@ -434,6 +434,27 @@ api.runtime.onConnect.addListener((port: Port) => {
       if (t !== undefined) await new Client(await settings()).forgetSession(`${browserName}-${t}-${BOOT}`).catch(() => undefined);
       return;
     }
+    if (msg.kind === "chats-list") {
+      try {
+        const chats = await new Client(await settings()).listChats();
+        send(port, { kind: "chats", chats });
+      } catch {
+        // offline: keep local extension history as-is
+      }
+      return;
+    }
+    if (msg.kind === "chats-save") {
+      await new Client(await settings()).saveChat(msg.conv).catch(() => undefined);
+      return;
+    }
+    if (msg.kind === "chats-rename") {
+      await new Client(await settings()).renameChat(msg.id, msg.title).catch(() => undefined);
+      return;
+    }
+    if (msg.kind === "chats-delete") {
+      await new Client(await settings()).deleteChat(msg.id).catch(() => undefined);
+      return;
+    }
     if (msg.kind === "open-accessibility") {
       await new Client(await settings()).post("/v1/assistant/accessibility/settings", {}).catch(() => undefined);
       return;

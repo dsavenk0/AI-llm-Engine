@@ -212,8 +212,11 @@ final class Workspace: ObservableObject {
     func askAboutProblem(_ d: Diagnostic, in f: OpenFile) {
         let lines = f.text.components(separatedBy: "\n")
         let lo = max(1, d.line - 3), hi = min(lines.count, d.line + 3)
-        let excerpt = (lo...max(lo, hi)).map { n in
-            (n == d.line ? "› " : "  ") + String(format: "%4d  ", n) + (n - 1 < lines.count ? lines[n - 1] : "")
+        let excerpt = (lo...max(lo, hi)).map { (n: Int) -> String in
+            let mark = n == d.line ? "› " : "  "
+            let num = String(format: "%4d  ", n)
+            let body = n - 1 < lines.count ? lines[n - 1] : ""
+            return mark + num + body
         }.joined(separator: "\n")
         ask("Fix this \(d.severity) in `\(f.path)` (line \(d.line), \(d.source)): \(d.message)\n\n```\n\(excerpt)\n```",
             attach: f.path)

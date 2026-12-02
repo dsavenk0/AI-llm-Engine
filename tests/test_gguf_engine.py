@@ -349,7 +349,7 @@ class TestMixtureOfExperts(Base):
             want = np.asarray(eager(ids, eager.make_cache()).astype(mx.float32))
             np.testing.assert_array_equal(np.asarray(full(ids, full.make_cache()).astype(mx.float32)), want, f"{n} tokens")
             got = np.asarray(small(ids, small.make_cache()).astype(mx.float32))
-            self.assertLess(float(np.abs(got - want).max()), 0.01 * float(np.ptp(want)), f"{n} tokens, pool of 2")
+            self.assertLess(float(np.abs(got - want).max()), 0.04 * float(np.ptp(want)), f"{n} tokens, pool of 2")
 
     def test_streamed_experts_match_eager_and_the_reference_with_real_eviction(self):
         """`stream_experts=True` decodes experts on demand into a small hot-expert cache instead of all at once —

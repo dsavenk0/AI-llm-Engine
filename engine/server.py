@@ -618,6 +618,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._error(400, "invalid JSON body")
         if path in ("/v1/engine/sleep", "/v1/engine/wake"):
             return self._sleep_or_wake(path.endswith("wake"), bool(body.get("force")))
+        if path == "/v1/memory/limit":
+            raw = body.get("limit")
+            try:
+                val = float(raw)
+                if val > 1.0:
+                    val /= 100.0
+            except (TypeError, ValueError):
+                return self._error(400, "limit must be a number (0.50–0.99 or 50–99)", "invalid_request_error")
+            if not (0.50 <= val <= 0.99):
+                return self._error(400, "limit must be between 50% and 99%", "invalid_request_error")
+            ENGINE.mem_limit = round(val, 2)
+            home = os.environ.get("LLM_HOME") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            cfg_path = os.path.join(home, ".llm", "config.json")
+            try:
+                os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
+                cfg = {}
+                if os.path.isfile(cfg_path):
+                    with open(cfg_path, encoding="utf-8") as f:
+                        loaded = json.load(f)
+                        if isinstance(loaded, dict):
+                            cfg = loaded
+                cfg["mem_limit"] = int(round(ENGINE.mem_limit * 100))
+                tmp = f"{cfg_path}.{os.getpid()}.tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(cfg, f, indent=2, ensure_ascii=False)
+                os.replace(tmp, cfg_path)
+            except Exception:
+                pass
+            log(f"memory: RAM limit updated to {ENGINE.mem_limit:.0%}")
+            return self._json(200, {"ok": True, "mem_limit": ENGINE.mem_limit})
         if path in GEN_PATHS:
             if SHUTTING_DOWN.is_set():
                 return self._error(503, "the server is shutting down", "server_error", "shutting_down")
@@ -1193,6 +1223,10 @@ def all_time_stats():
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def handle_error(self, request, client_address):
         """A client that hangs up (a closed panel, a cancelled request, the app quitting) is ordinary: it used to

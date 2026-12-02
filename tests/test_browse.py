@@ -8,6 +8,7 @@ cannot run (not macOS, or no swiftc to build it): the log then says the page che
 import json
 import os
 import platform
+import shlex
 import signal
 import socket
 import subprocess
@@ -52,7 +53,16 @@ def site():
 
 
 def serve_cmd(port):
-    return f"{sys.executable} -m http.server {port} --bind 127.0.0.1"
+    code = (
+        f"import http.server, socketserver; "
+        f"S = type('S', (http.server.ThreadingHTTPServer,), {{'daemon_threads': True, 'server_bind': lambda self: ("
+        f"socketserver.TCPServer.server_bind(self), setattr(self, 'server_name', '127.0.0.1'), "
+        f"setattr(self, 'server_port', self.server_address[1]))}}); "
+        f"s = S(('127.0.0.1', {port}), http.server.SimpleHTTPRequestHandler); "
+        f"print('Serving HTTP on 127.0.0.1 port {port} (http://127.0.0.1:{port}/) ...', flush=True); "
+        f"s.serve_forever()"
+    )
+    return f"{shlex.quote(sys.executable)} -u -c {shlex.quote(code)}"
 
 
 class TestDevServer(unittest.TestCase):

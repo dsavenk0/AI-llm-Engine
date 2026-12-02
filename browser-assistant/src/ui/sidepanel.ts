@@ -273,7 +273,11 @@ function renderTask(v: AgentView): void {
     const steps = v.steps.map((s) => `• ${s.summary} — ${s.result}`).join("\n");
     const end = v.state === "completed" ? (v.message || "Done.") : v.state === "cancelled" ? "Stopped." : (v.message || "Stopped.");
     void convs.add(t.conv, { q: `Act: ${v.goal}`, a: (steps ? steps + "\n" : "") + end }, { url: currentUrl })
-      .then((id) => convs.bind(v.tabId, id));
+      .then(async (id) => {
+        await convs.bind(v.tabId, id);
+        const saved = await convs.get(id);
+        if (saved) post({ kind: "chats-save", conv: saved });
+      });
   }
   let card = t.agents.get(v.id);
   if (!card) {
@@ -527,12 +531,17 @@ async function renderHistory(): Promise<void> {
     rename.addEventListener("click", async (e) => {
       e.stopPropagation();
       const name = prompt("Name of the conversation", c.title);
-      if (name) { await convs.rename(c.id, name); void renderHistory(); }
+      if (name) {
+        await convs.rename(c.id, name);
+        post({ kind: "chats-rename", id: c.id, title: name });
+        void renderHistory();
+      }
     });
     del.addEventListener("click", async (e) => {
       e.stopPropagation();
       if (tabId !== null && byTab.get(tabId)?.conv === c.id) post({ kind: "forget-session" });
       await convs.remove(c.id);
+      post({ kind: "chats-delete", id: c.id });
       if (tabId !== null && byTab.get(tabId)?.conv === c.id) $("clear").click();
       void renderHistory();
     });
@@ -550,7 +559,10 @@ async function renderHistory(): Promise<void> {
 $("history").addEventListener("click", () => {
   historySheet.hidden = !historySheet.hidden;
   $("history").setAttribute("aria-expanded", String(!historySheet.hidden));
-  if (!historySheet.hidden) void renderHistory();
+  if (!historySheet.hidden) {
+    post({ kind: "chats-list" });
+    void renderHistory();
+  }
 });
 $("settings").addEventListener("click", () => void api.runtime.openOptionsPage());
 
@@ -699,13 +711,20 @@ function onEvent(ev: UiEvent): void {
   } else if (ev.kind === "shot") {
     lastBubble?.append(el("img", { class: "shot", src: ev.dataUrl, alt: "The screenshot sent with this question" }));
     scroll();
+  } else if (ev.kind === "chats") {
+    void convs.mergeRemote(ev.chats).then(() => { if (!historySheet.hidden) void renderHistory(); });
   } else if (ev.kind === "chat" && answer) {
     answer.a.on(ev.event);
     if (ev.event.type === "done" && answer.a.text().trim()) {
       // a finished answer joins the stored conversation of its tab
       const t = thread(answer.tab), tab = answer.tab;
       void convs.add(t.conv, { q: answer.q, a: answer.a.text() }, { url: currentUrl })
-        .then((id) => convs.bind(tab, id)).then(() => { if (!historySheet.hidden) void renderHistory(); });
+        .then(async (id) => {
+          await convs.bind(tab, id);
+          const saved = await convs.get(id);
+          if (saved) post({ kind: "chats-save", conv: saved });
+        })
+        .then(() => { if (!historySheet.hidden) void renderHistory(); });
     }
     syncButtons();
     scroll();
@@ -754,6 +773,7 @@ try {
   // storage blocked: the default mode
 }
 post({ kind: "subscribe" });
+post({ kind: "chats-list" });
 void api.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
   if (!tab || tab.id === undefined) return;
   windowId = tab.windowId;

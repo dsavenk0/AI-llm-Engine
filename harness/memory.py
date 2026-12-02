@@ -86,3 +86,38 @@ def session_block(root):
         return ""
     return ("\n\nNotes you saved at the end of the previous session (they may be outdated — verify "
             "against the files before relying on them):\n" + text)
+
+
+# ───────────────────────── implementation plan (written by Plan mode) ─────────────────────────
+PLAN = ".llm/plan.md"
+PLAN_MAX = 4000
+
+
+def load_plan(root):
+    p = os.path.join(root, PLAN)
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            text = f.read().strip()
+    except OSError:
+        return ""
+    return text[:PLAN_MAX].rsplit("\n", 1)[0] + "\n…" if len(text) > PLAN_MAX else text
+
+
+def save_plan(root, text):
+    text = str(text or "").strip()
+    if not text:
+        return None
+    p = os.path.join(root, PLAN)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text + "\n")
+    os.replace(tmp, p)
+    return p
+
+
+def plan_block(root):
+    text = load_plan(root)
+    if not text:
+        return ""
+    return "\n\nCurrent implementation plan saved in .llm/plan.md:\n" + text

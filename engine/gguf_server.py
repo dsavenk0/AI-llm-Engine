@@ -13,6 +13,7 @@ import json
 import os
 import signal
 import socket
+import socketserver
 import subprocess
 import sys
 import threading
@@ -319,6 +320,12 @@ def auto_context(model_ctx, ram_gb):
     return int(min(model_ctx or cap, cap))
 
 
+class _LocalHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def main(argv=None):
     global ARGS, INNER, LOG
     ap = argparse.ArgumentParser(description="OpenAI-compatible front for a GGUF model (llama.cpp / InferSSD)")
@@ -379,7 +386,7 @@ def main(argv=None):
                 LOG("sleep: model unloaded (idle); it wakes on the next request")
     threading.Thread(target=idle_watch, daemon=True).start()
 
-    srv = ThreadingHTTPServer((ARGS.host, ARGS.port), Handler)
+    srv = _LocalHTTPServer((ARGS.host, ARGS.port), Handler)
     srv.daemon_threads = True
 
     def bye(*_):

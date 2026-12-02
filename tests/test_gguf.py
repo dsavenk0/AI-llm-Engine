@@ -245,13 +245,17 @@ class TestInstaller(unittest.TestCase):
 
 
 FAKE_SERVER = r'''#!/usr/bin/env python3
-import json, sys, time
+import json, socketserver, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 args = sys.argv[1:]
 port = int(args[args.index("--port") + 1])
 open(sys.argv[0] + ".args", "w").write(" ".join(args))
 LOAD = float(__import__("os").environ.get("FAKE_LOAD", "0"))
 time.sleep(LOAD)
+class S(ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
@@ -271,7 +275,7 @@ class H(BaseHTTPRequestHandler):
                                "usage": {"prompt_tokens": 7, "completion_tokens": 2}}).encode()
             self.send_response(200); self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
-ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+S(("127.0.0.1", port), H).serve_forever()
 '''
 
 

@@ -1097,6 +1097,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json(200, a.refresh())
         if path == "/v1/assistant/workspace/status":
             return self._json(200, a.workspace.status())
+        if path == "/v1/assistant/chats":
+            return self._json(200, {"chats": _shared_chats_list()})
         if path == "/v1/assistant/events":
             self._start_stream()
             with a.lock:
@@ -1177,6 +1179,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._json(200, a.workspace_undo(body))
             if path == "/v1/assistant/session/forget":
                 return self._json(200, a.forget_session(body))
+            if path == "/v1/assistant/chats/save":
+                return self._json(200, _shared_chat_save(body))
+            if path == "/v1/assistant/chats/rename":
+                return self._json(200, _shared_chat_rename(body))
+            if path == "/v1/assistant/chats/delete":
+                return self._json(200, _shared_chat_delete(body))
             if path == "/v1/assistant/audio/setup":
                 return self._json(200, a.audio_setup())
             if path == "/v1/assistant/audio/transcribe":
@@ -1207,8 +1215,115 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._error(404, "not_found", "unknown path")
 
 
+def _safe_chat_id(raw):
+    cid = str(raw or "").strip()[:120]
+    if not cid or "/" in cid or "\\" in cid or ".." in cid:
+        raise Conflict("bad_request", "invalid chat id")
+    return cid
+
+
+def _shared_chat_turns(messages):
+    from harness import sessions
+    turns = []
+    pending_q = None
+    for m in messages:
+        role = m.get("role")
+        text = sessions._text(m.get("content")).strip()
+        if not text:
+            continue
+        if role == "user":
+            if pending_q is not None:
+                turns.append({"q": pending_q, "a": ""})
+            pending_q = text
+        elif role == "assistant":
+            if pending_q is None:
+                turns.append({"q": "", "a": text})
+            else:
+                turns.append({"q": pending_q, "a": text})
+                pending_q = None
+    if pending_q is not None:
+        turns.append({"q": pending_q, "a": ""})
+    return turns[-40:]
+
+
+def _shared_chats_list():
+    from harness import sessions
+    out = []
+    for c in sessions.all_chats()[:60]:
+        turns = _shared_chat_turns(c.messages)
+        if not turns:
+            continue
+        out.append({
+            "id": c.id,
+            "title": c.title or "New chat",
+            "host": os.path.basename(c.project) if c.project else "LLMBar",
+            "url": "",
+            "updated": int(c.updated * 1000),
+            "turns": turns,
+        })
+    return out
+
+
+def _shared_chat_save(body):
+    from harness import sessions
+    conv = body.get("conv") if isinstance(body.get("conv"), dict) else body
+    if not isinstance(conv, dict):
+        raise Conflict("bad_request", "conv is required")
+    cid = _safe_chat_id(conv.get("id"))
+    turns = conv.get("turns") if isinstance(conv.get("turns"), list) else []
+    msgs = []
+    for t in turns:
+        if not isinstance(t, dict):
+            continue
+        q = str(t.get("q") or "").strip()
+        a = str(t.get("a") or "").strip()
+        if q:
+            msgs.append({"role": "user", "content": q})
+        if a:
+            msgs.append({"role": "assistant", "content": a})
+    if not msgs:
+        return {"ok": True}
+    path = os.path.join(sessions.default_dir(), cid + ".jsonl")
+    chat = sessions.read(path) if os.path.exists(path) else sessions.Chat(
+        path, {"chat": cid, "created": time.time(), "project": None, "title": str(conv.get("title") or "")}, [], time.time()
+    )
+    title = str(conv.get("title") or "").strip()
+    if title and title != chat.title:
+        chat.rename(title)
+    chat.sync(msgs)
+    return {"ok": True}
+
+
+def _shared_chat_rename(body):
+    from harness import sessions
+    cid = _safe_chat_id(body.get("id"))
+    title = str(body.get("title") or "").strip()
+    if not title:
+        raise Conflict("bad_request", "title is required")
+    path = os.path.join(sessions.default_dir(), cid + ".jsonl")
+    chat = sessions.read(path) if os.path.exists(path) else None
+    if chat:
+        chat.rename(title)
+    return {"ok": True}
+
+
+def _shared_chat_delete(body):
+    from harness import sessions
+    cid = _safe_chat_id(body.get("id"))
+    path = os.path.join(sessions.default_dir(), cid + ".jsonl")
+    chat = sessions.read(path) if os.path.exists(path) else None
+    if chat:
+        sessions.delete(chat)
+    return {"ok": True}
+
+
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
+
+    def server_bind(self):
+        import socketserver
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def __init__(self, assistant, token, port=PORT):
         super().__init__(("127.0.0.1", port), Handler)

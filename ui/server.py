@@ -12,6 +12,7 @@ import re
 import secrets
 import shutil
 import socket
+import socketserver
 import subprocess
 import sys
 import threading
@@ -91,18 +92,23 @@ class Project:
 
     # ---- paths
     def resolve(self, rel, must_exist=True):
-        full = os.path.realpath(os.path.join(self.root, rel or "."))
+        raw = str(rel or ".")
+        full = os.path.realpath(os.path.join(self.root, raw))
+        # Local models sometimes append a trailing space or newline to a path argument ("packages\n").
+        if must_exist and not os.path.exists(full) and raw.strip() != raw:
+            raw = raw.strip() or "."
+            full = os.path.realpath(os.path.join(self.root, raw))
         if full != self.root and not full.startswith(self.root + os.sep):
-            inside = os.path.normpath(os.path.join(self.root, rel or "."))
+            inside = os.path.normpath(os.path.join(self.root, raw))
             if inside == self.root or inside.startswith(self.root + os.sep):       # a link inside points out
-                raise PermissionError(f"{rel} is a link to {full}, outside the project (in a firmware root that is "
+                raise PermissionError(f"{raw} is a link to {full}, outside the project (in a firmware root that is "
                                       f"normal: it points into the device's own file system) — it is not followed")
             raise PermissionError("path is outside the project")
         parts = os.path.relpath(full, self.root).split(os.sep)
         if ".git" in parts:
             raise PermissionError("the .git folder is not accessible")
         if must_exist and not os.path.exists(full):
-            raise FileNotFoundError(rel)
+            raise FileNotFoundError(raw)
         return full
 
     def rel(self, full):
@@ -677,7 +683,8 @@ class Handler(BaseHTTPRequestHandler):
                     "vision": bool(h.get("vision")), "vision_capable": bool(h.get("vision_capable")),
                     "efforts": [e for e in (h.get("efforts") or []) if isinstance(e, str)],
                     "thinking_supported": h.get("thinking_supported", True) is not False,
-                    "progress": h.get("progress"), "busy": bool(h.get("busy"))}
+                    "progress": h.get("progress"), "busy": bool(h.get("busy")),
+                    "mem_limit": h.get("mem_limit")}
         except (OSError, ValueError):
             return None
 
@@ -690,6 +697,24 @@ class Handler(BaseHTTPRequestHandler):
     def api_engine(self, P, q, body):
         """Lightweight engine health poll (no git status) — used every second while a reply is in flight."""
         return self._json(200, {"engine": self._engine_info()})
+
+    def api_memory_limit(self, P, q, body):
+        ep = self.server.endpoint
+        if ep.remote:
+            return self._error(400, "cannot change RAM limit of a remote server")
+        url = ep.health_url.rsplit("/health", 1)[0] + "/v1/memory/limit"
+        req = urllib.request.Request(url, method="POST",
+                                     data=json.dumps({"limit": body.get("limit")}).encode(),
+                                     headers={"Content-Type": "application/json", **ep.headers()})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return self._json(200, json.load(r))
+        except urllib.error.HTTPError as e:
+            detail = e.read(300).decode("utf-8", "replace")
+            e.close()
+            return self._error(e.code, detail)
+        except (OSError, ValueError) as e:
+            return self._error(502, str(e))
 
     def api_endpoint(self, P, q, body):
         """GET: where the model is. PUT {url, key, model, confirm} points the assistant at another server
@@ -1062,6 +1087,10 @@ class Handler(BaseHTTPRequestHandler):
 
 class UIServer(ThreadingHTTPServer):
     daemon_threads = True
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def __init__(self, project, port=0, engine_port=8090, token=None):
         super().__init__(("127.0.0.1", port), Handler)

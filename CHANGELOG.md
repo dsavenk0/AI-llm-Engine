@@ -10,9 +10,19 @@ All notable changes to AI-llm-Engine. Dates are 2026. Russian version: [CHANGELO
   waiting for approval — with an elapsed timer, instead of a silent spinner.
 - **Model-switch divider in chat:** switching models (from the editor, LLMBar or CLI) inserts a subtle wavy
   `Switched to <model>` divider in the conversation and saves it with the chat.
-- **Unified chat history across Editor, CLI and Voice:** all three share `LLMBar/sessions/*.jsonl`, so chats
-  started in any of them can be continued, renamed and deleted from any other (existing Editor and Voice chats are
-  imported automatically).
+- **Unified chat history across Editor, CLI, Voice and Browser Extension:** all four share `LLMBar/sessions/*.jsonl`
+  (the browser assistant syncs via `/v1/assistant/chats*`), so chats started in any of them can be continued, renamed
+  and deleted from any other (existing Editor and Voice chats are imported automatically).
+- **Plan Mode `.llm/plan.md` memory & clarifying dialog:** Plan Mode analyzes the project first, clarifies details
+  via a modal dialog when needed, saves approved plans to `.llm/plan.md` (and reloads them on future turns), and asks
+  explicit approval before executing.
+- **In-chat RAM limit expansion:** when a prompt hits the memory guard, the assistant asks directly in chat to raise
+  the limit, updates the live engine cap (`POST /v1/memory/limit`) without restarting the model (and saves it to
+  `.llm/config.json`), and automatically retries the step.
+- **Queued & forced messages while busy, Copy/Reply actions & context menus, and floating scroll-to-bottom button:**
+  queue follow-up messages (`Queue`, or Enter while busy) or interrupt and send immediately (`Now` ⚡), persistent
+  *Effort* toggle with larger hit targets, one-click Copy/Reply buttons + right-click context menus (`Copy` / `Reply` /
+  `Put in input`) on chat messages and errors, and a floating `↓` button when scrolled up.
 - **File menu like VS Code's** in the code editor: New Text File (⌘N, an `untitled.txt` in the project), New File…
   (⌃⌥⌘N, any path, folders made), Open… (⌘O: a file — inside the project it opens in a tab, outside its folder
   becomes the project), Open Recent, Save As… (⇧⌘S) and Revert File. New Chat moves to ⌥⌘N. A new file never
@@ -65,6 +75,14 @@ All notable changes to AI-llm-Engine. Dates are 2026. Russian version: [CHANGELO
   of the project (common in a firmware's root file system) — instead of showing only the path.
 - **Images on MLX models stored in a single file.** A model without a `model.safetensors.index.json` (one
   `model.safetensors`) had its vision tower overlooked, so it answered as text-only; it now reads images.
+- **Reliable code exploration & editing under tight RAM:** discarded truncated XML tool calls cut off by RAM token
+  caps, capped un-ranged `read_file` and per-file `search` outputs, made `list_dir` breadth-first so `build/` never
+  hides sibling folders, pruned old tool outputs from context, detected `A-B-A-B` tool loops, and made expanded tool
+  steps display deterministic file paths and line ranges instead of random argument values.
+- **Chat scroll jump, text selection & GitHub Actions `macos-15` CI:** fixed chat jumping back to the top during
+  streaming updates; widened text-selection hit targets on user, error, approval and question cards; fixed a Swift
+  compiler type-check timeout in `Workspace.swift`, skipped the optional `mlx_lm` test when absent, eliminated
+  `socket.getfqdn()` localhost hangs in HTTP servers and tests, and adjusted MoE fp16 VM tolerance.
 
 ## 1.5.0 — 25 November
 

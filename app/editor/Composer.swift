@@ -292,12 +292,13 @@ struct Composer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            queueStrip
             chips
             ComposerTextView(text: $draft, placeholder: "Just chat, or describe a task…",
                              onSend: send, onImage: { addImage($0) }, onFiles: { addFiles($0) },
                              onCycleMode: { store.mode = store.mode.next })
                 .frame(height: 74)
-                .help("Enter — send · Shift+Enter — new line · Shift+Tab — next mode")
+                .help("Enter — send (or queue while busy) · Shift+Enter — new line · Shift+Tab — next mode")
                 .padding(4)
                 .background(Palette.field, in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Palette.hairline))
@@ -333,6 +334,20 @@ struct Composer: View {
                 contextButton
                 modeButton
                 if store.busy {
+                    if canSend {
+                        Button(action: send) {
+                            Label(L("Queue", "В очередь"), systemImage: "clock.arrow.circlepath")
+                        }
+                        .buttonStyle(.bordered)
+                        .help(L("Send automatically after the current reply finishes (Enter)",
+                                "Отправить автоматически после завершения текущего ответа (Enter)"))
+                        Button(action: forceSend) {
+                            Label(L("Now", "Сейчас"), systemImage: "bolt.fill")
+                        }
+                        .buttonStyle(.borderedProminent).tint(Palette.send)
+                        .help(L("Stop the current reply and send this message immediately",
+                                "Прервать текущий ответ и отправить это сообщение немедленно"))
+                    }
                     Button("Stop") { store.stop() }.buttonStyle(.bordered)
                 } else {
                     if store.canRetry, !canSend {           // a stopped/failed/unfinished turn, nothing typed yet
@@ -347,6 +362,33 @@ struct Composer: View {
             }.font(.callout)
             if let n = dictation.note { Text(n).font(.caption).foregroundColor(Palette.yellow) }
         }.padding(10).background(Palette.panel)
+    }
+
+    @ViewBuilder
+    private var queueStrip: some View {
+        if !store.queuedMessages.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(store.queuedMessages.enumerated()), id: \.offset) { idx, text in
+                    HStack(spacing: 6) {
+                        Image(systemName: "clock").font(.caption2).foregroundColor(Palette.accent)
+                        Text(L("Queued:", "В очереди:")).font(.caption).foregroundColor(.secondary)
+                        Text(text).font(.caption).lineLimit(1).truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        Button { store.sendQueuedNow(at: idx) } label: {
+                            Image(systemName: "bolt.fill").font(.caption2)
+                        }.buttonStyle(.plain).foregroundColor(Palette.accent)
+                            .help(L("Send now (interrupt current reply)", "Отправить сейчас (прервать текущий ответ)"))
+                        Button { store.removeQueued(at: idx) } label: {
+                            Image(systemName: "xmark.circle.fill").font(.caption)
+                        }.buttonStyle(.plain).foregroundColor(.secondary)
+                            .help(L("Remove from queue", "Убрать из очереди"))
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(Palette.field, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Palette.hairline))
+                }
+            }
+        }
     }
 
     // MARK: the modes control (replaces the Think / Auto / Images checkboxes)
@@ -417,13 +459,29 @@ struct Composer: View {
     }
 
     private func send() {
-        guard canSend, !store.busy else { return }
+        guard canSend else { return }
         if dictation.listening { dictation.stop() }
+        if store.busy {
+            store.enqueue(draft)
+            draft = ""
+            return
+        }
         if let bad = ws.unreadableAttachment() {   // a document that cannot be read: do not send, keep the text
             ws.say("Can't read \(bad) — nothing was sent. Remove or fix the file and try again.", bad: true)
             return
         }
         store.send(draft)
+        draft = ""
+    }
+
+    private func forceSend() {
+        guard canSend else { return }
+        if dictation.listening { dictation.stop() }
+        if let bad = ws.unreadableAttachment() {
+            ws.say("Can't read \(bad) — nothing was sent. Remove or fix the file and try again.", bad: true)
+            return
+        }
+        store.sendNow(draft)
         draft = ""
     }
 
@@ -528,20 +586,22 @@ struct ModesPanel: View {
             Text("Effort")
             Text("(\(current.prefix(1).uppercased() + current.dropFirst()))").foregroundColor(.secondary)
             Spacer()
-            HStack(spacing: 14) {
+            HStack(spacing: 10) {
                 ForEach(pos, id: \.self) { p in
                     Button {
                         let s = EffortScale.setting(for: p)
                         store.think = s.think; store.effort = s.effort
                     } label: {
-                        Circle().fill(p == current ? Color.primary.opacity(0.85) : Color.primary.opacity(0.25))
-                            .frame(width: p == current ? 14 : 7, height: p == current ? 14 : 7)
-                            .frame(width: 16, height: 16)
+                        Circle().fill(p == current ? Palette.accent : Color.primary.opacity(0.28))
+                            .frame(width: p == current ? 14 : 8, height: p == current ? 14 : 8)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }.buttonStyle(.plain).help(p == "off" ? "No reasoning" : "Reasoning: \(p)")
                 }
             }
-            .padding(.horizontal, 12).padding(.vertical, 6)
+            .padding(.horizontal, 8).padding(.vertical, 2)
             .background(Palette.field, in: Capsule())
+            .overlay(Capsule().stroke(Palette.hairline))
         }
         .padding(.horizontal, 10).padding(.vertical, 4)
     }

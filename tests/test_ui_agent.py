@@ -52,8 +52,31 @@ class ScriptedEngine(BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_POST(self):
-        ScriptedEngine.seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-        events = ScriptedEngine.script.pop(0) if ScriptedEngine.script else [text("(nothing scripted)")]
+        body_in = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/v1/memory/limit":
+            val = float(body_in.get("limit", 0.88))
+            if isinstance(ScriptedEngine.health, dict):
+                ScriptedEngine.health["mem_limit"] = val
+            ScriptedEngine.seen.append({"_path": self.path, **body_in})
+            out = json.dumps({"ok": True, "mem_limit": val}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
+        ScriptedEngine.seen.append(body_in)
+        nxt = ScriptedEngine.script.pop(0) if ScriptedEngine.script else [text("(nothing scripted)")]
+        if isinstance(nxt, tuple):
+            code, err_obj = nxt
+            out = json.dumps(err_obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
+        events = nxt
         body = "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode() + b"data: [DONE]\n\n"
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -290,7 +313,9 @@ class TestPlanMode(Base):
 
         ev = self.agent("what should change?", react=react, mode="plan")
         self.assertEqual(len(plans), 1)
+        self.assertEqual(plans[0].get("path"), ".llm/plan.md")
         self.assertIn("return 2", plans[0]["new"])
+        self.assertIn("return 2", self.read(".llm/plan.md"))
         self.assertEqual(ev[-1]["type"], "done")
         # the edit after approval applied without asking again — Edit-automatically, not a second approval
         self.assertFalse([e for e in ev if e["type"] == "approval" and e.get("kind") != "plan"])
@@ -761,3 +786,72 @@ class TestStuckAgent(Base):
         with open(os.path.join(self.root, "src/app.py")) as f:
             self.assertIn("return 2", f.read())
         self.assertEqual(len(ScriptedEngine.seen), 3)
+
+    def test_read_file_caps_huge_files_and_accepts_line_strings(self):
+        big = "\n".join(f"line {i}" for i in range(1, 501)) + "\n"
+        with open(os.path.join(self.root, "big.txt"), "w") as f:
+            f.write(big)
+        ScriptedEngine.script = [
+            [call(1, "read_file", {"path": "big.txt"})],
+            [call(2, "read_file", {"path": "big.txt", "start": "251", "end": "260"})],
+            [text("ok")],
+        ]
+        ev = self.agent("read big")
+        self.assertEqual(ev[-1]["type"], "done")
+        r1 = [m["content"] for m in ScriptedEngine.seen[1]["messages"] if m["role"] == "tool"][-1]
+        r2 = [m["content"] for m in ScriptedEngine.seen[2]["messages"] if m["role"] == "tool"][-1]
+        self.assertIn("showing lines 1–250 of 500", r1)
+        self.assertNotIn("  251  line 251", r1)
+        self.assertIn("  251  line 251", r2)
+        self.assertIn("  260  line 260", r2)
+
+    def test_list_dir_is_breadth_first_and_pruning_trims_old_tool_outputs(self):
+        build = os.path.join(self.root, "build")
+        pkgs = os.path.join(self.root, "packages")
+        os.makedirs(build, exist_ok=True)
+        os.makedirs(pkgs, exist_ok=True)
+        for i in range(40):
+            with open(os.path.join(build, f"artifact_{i:02d}.o"), "w") as f:
+                f.write("x")
+        with open(os.path.join(pkgs, "target.py"), "w") as f:
+            f.write("ok = 1\n")
+        ScriptedEngine.script = [[call(1, "list_dir", {"path": "."})], [text("ok")]]
+        self.agent("list")
+        listing = [m["content"] for m in ScriptedEngine.seen[1]["messages"] if m["role"] == "tool"][-1]
+        self.assertIn("build/", listing)
+        self.assertIn("packages/", listing)
+        self.assertIn("packages/target.py", listing)
+        self.assertIn("more in build/", listing)
+
+        convo = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "go"},
+            {"role": "tool", "tool_call_id": "1", "content": "header1\n" + ("a" * 20000)},
+            {"role": "tool", "tool_call_id": "2", "content": "header2\n" + ("b" * 20000)},
+            {"role": "tool", "tool_call_id": "3", "content": "recent1"},
+            {"role": "tool", "tool_call_id": "4", "content": "recent2"},
+        ]
+        agentloop._prune_old_tool_outputs(convo, budget_chars=32000, keep_recent=2)
+        self.assertIn("trimmed earlier tool output", convo[2]["content"])
+        self.assertEqual(convo[4]["content"], "recent1")
+        self.assertEqual(convo[5]["content"], "recent2")
+
+    def test_ram_limit_error_offers_in_chat_raise_and_retries(self):
+        ScriptedEngine.health = {"mem_limit": 0.88}
+        ScriptedEngine.script = [
+            (503, {"error": {"message": "not enough free RAM: 89% in use, limit 88%"}}),
+            [text("All good after raising limit.")],
+        ]
+        questions = []
+
+        def react(ev, run_id):
+            if ev["type"] == "question":
+                questions.append(ev)
+                self.answer(run_id, "question", ev["id"], text=ev["options"][0])
+
+        ev = self.agent("run", react=react)
+        self.assertEqual(len(questions), 1)
+        self.assertIn("92%", questions[0]["options"][0])
+        self.assertEqual(ScriptedEngine.health["mem_limit"], 0.92)
+        self.assertEqual(ev[-1]["type"], "done")
+        self.assertIn("All good", "".join(e["text"] for e in ev if e["type"] == "delta"))
