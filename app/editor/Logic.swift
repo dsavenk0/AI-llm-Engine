@@ -968,3 +968,159 @@ enum OpenFileIntent {
         return words.contains { m.contains($0) }
     }
 }
+
+// MARK: - composer quick commands (`/`) & `@` file attachment mentions
+
+struct SlashCommand: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let subtitleEn: String
+    let subtitleRu: String
+    let icon: String
+}
+
+enum SlashCommands {
+    static let all: [SlashCommand] = [
+        SlashCommand(id: "/compact", title: "Compact",
+                     subtitleEn: "Summarize earlier turns and reset SSD context",
+                     subtitleRu: "Сжать контекст и сбросить SSD-контекст",
+                     icon: "arrow.triangle.2.circlepath"),
+        SlashCommand(id: "/clear", title: "Clear chat",
+                     subtitleEn: "Clear chat messages and delete SSD context",
+                     subtitleRu: "Очистить чат и удалить SSD-контекст",
+                     icon: "trash"),
+        SlashCommand(id: "/new", title: "New chat",
+                     subtitleEn: "Start a fresh conversation",
+                     subtitleRu: "Начать новый чат",
+                     icon: "square.and.pencil"),
+        SlashCommand(id: "/auto", title: "Auto mode",
+                     subtitleEn: "Edit and run routine commands without pausing",
+                     subtitleRu: "Режим Auto: работать без остановок",
+                     icon: "bolt"),
+        SlashCommand(id: "/plan", title: "Plan mode",
+                     subtitleEn: "Explore and ask clarifying questions first",
+                     subtitleRu: "Режим Plan: сначала план и вопросы",
+                     icon: "list.bullet.clipboard"),
+        SlashCommand(id: "/manual", title: "Manual mode",
+                     subtitleEn: "Ask approval before every edit and command",
+                     subtitleRu: "Режим Manual: спрашивать на каждом шаге",
+                     icon: "hand.raised"),
+        SlashCommand(id: "/web", title: "Toggle web",
+                     subtitleEn: "Turn web search on or off",
+                     subtitleRu: "Включить/выключить поиск в интернете",
+                     icon: "globe"),
+        SlashCommand(id: "/effort", title: "Cycle effort",
+                     subtitleEn: "Switch reasoning effort (when supported)",
+                     subtitleRu: "Переключить глубину рассуждений (Effort)",
+                     icon: "brain"),
+        SlashCommand(id: "/retry", title: "Retry",
+                     subtitleEn: "Retry the last request",
+                     subtitleRu: "Повторить последний запрос",
+                     icon: "arrow.clockwise"),
+        SlashCommand(id: "/stop", title: "Stop",
+                     subtitleEn: "Stop the current generation",
+                     subtitleRu: "Остановить текущую генерацию",
+                     icon: "stop.circle"),
+        SlashCommand(id: "/skills", title: "Skills",
+                     subtitleEn: "Show available workspace and personal skills",
+                     subtitleRu: "Показать доступные навыки",
+                     icon: "wand.and.stars"),
+        SlashCommand(id: "/help", title: "Help",
+                     subtitleEn: "List slash commands and @ file mentions",
+                     subtitleRu: "Показать список команд / и файлов @",
+                     icon: "questionmark.circle"),
+    ]
+}
+
+enum ComposerTrigger: Equatable {
+    case slash(query: String)
+    case mention(query: String, startOffset: Int)
+}
+
+enum ComposerAutocomplete {
+    static func detect(in text: String) -> ComposerTrigger? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("/"), !trimmed.contains(where: { $0.isWhitespace || $0.isNewline }) {
+            return .slash(query: String(trimmed.dropFirst()).lowercased())
+        }
+        guard let atIdx = text.lastIndex(of: "@") else { return nil }
+        if atIdx > text.startIndex {
+            let prev = text[text.index(before: atIdx)]
+            if !(prev.isWhitespace || prev.isNewline) { return nil }
+        }
+        let after = text[text.index(after: atIdx)...]
+        if after.contains(where: { $0.isWhitespace || $0.isNewline }) { return nil }
+        return .mention(query: String(after), startOffset: text.distance(from: text.startIndex, to: atIdx))
+    }
+
+    static func replaceMention(in text: String, startOffset: Int, with path: String) -> String {
+        guard startOffset >= 0, startOffset <= text.count else { return text }
+        let idx = text.index(text.startIndex, offsetBy: startOffset)
+        return String(text[..<idx]) + "@\(path) "
+    }
+
+    static func matchCommands(_ query: String) -> [SlashCommand] {
+        var q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.hasPrefix("/") { q.removeFirst() }
+        if q.isEmpty { return SlashCommands.all }
+        var ranked: [(Int, SlashCommand)] = []
+        for cmd in SlashCommands.all {
+            let name = String(cmd.id.dropFirst()).lowercased()
+            if name.hasPrefix(q) {
+                ranked.append((3, cmd))
+            } else if name.contains(q) {
+                ranked.append((2, cmd))
+            } else if cmd.title.lowercased().contains(q)
+                || cmd.subtitleEn.lowercased().contains(q)
+                || cmd.subtitleRu.lowercased().contains(q) {
+                ranked.append((1, cmd))
+            }
+        }
+        return ranked.sorted { $0.0 > $1.0 }.map(\.1)
+    }
+
+    static func matchFiles(_ query: String, in files: [String], activePath: String?, limit: Int = 8) -> [String] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty {
+            var out: [String] = []
+            if let ap = activePath, !ap.isEmpty, files.contains(ap) || !files.isEmpty {
+                out.append(ap)
+            }
+            for f in files where !out.contains(f) {
+                out.append(f)
+                if out.count >= limit { break }
+            }
+            return Array(out.prefix(limit))
+        }
+        var scored: [(tier: Int, active: Int, fuzzy: Int, len: Int, idx: Int, path: String)] = []
+        for (i, path) in files.enumerated() {
+            let base = (path as NSString).lastPathComponent.lowercased()
+            let low = path.lowercased()
+            let tier: Int
+            let fuzzy: Int
+            if base == q {
+                tier = 4; fuzzy = 1000
+            } else if base.hasPrefix(q) {
+                tier = 3; fuzzy = 500
+            } else if base.contains(q) {
+                tier = 2; fuzzy = 250
+            } else if low.contains(q) {
+                tier = 1; fuzzy = 100
+            } else if let s = PaletteMatch.score(q, in: path) {
+                tier = 0; fuzzy = s
+            } else {
+                continue
+            }
+            let isActive = (activePath != nil && path == activePath) ? 1 : 0
+            scored.append((tier, isActive, fuzzy, path.count, i, path))
+        }
+        scored.sort { a, b in
+            if a.tier != b.tier { return a.tier > b.tier }
+            if a.active != b.active { return a.active > b.active }
+            if a.fuzzy != b.fuzzy { return a.fuzzy > b.fuzzy }
+            if a.len != b.len { return a.len < b.len }
+            return a.idx < b.idx
+        }
+        return scored.prefix(limit).map(\.path)
+    }
+}

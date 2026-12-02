@@ -5,6 +5,16 @@ All notable changes to AI-llm-Engine. Dates are 2026. Russian version: [CHANGELO
 ## Unreleased
 
 ### Added
+- **Uninterrupted Auto mode & sticky command confirmation:** `auto` mode now runs continuously without stopping at
+  an artificial step limit, automatically recovers from repeated-call or failure stalls (including narration-only or
+  code-fence pauses), and waits indefinitely for dangerous command confirmations with SSE keepalives and a sticky
+  confirmation bar directly above the composer.
+- **Automatic SSD context cleanup on Clear/Delete chat:** added `Clear chat` menu actions and `POST /api/context/clear`
+  so clearing or deleting a chat immediately deletes `.llm/context/<chat_id>.json` from disk.
+- **Quick slash commands (`/`) and `@` file attachment picker:** typing `/` opens an interactive command palette
+  (`/compact`, `/clear`, `/new`, `/auto`, `/plan`, `/manual`, `/web`, `/effort`, `/retry`, `/stop`, `/skills`, `/help`),
+  and typing `@` opens project file autocomplete with ↑↓ / Tab / Enter / Esc navigation to attach files right from
+  the composer.
 - **Live model activity status & generation speed in LLM Editor:** while the assistant is working, the chat shows what
   the model is actually doing — prompt prefill percentage, token progress and bar, thinking, active tool name,
   live generation speed (`tok/s`), or waiting for approval — with an elapsed timer, instead of a silent spinner, and

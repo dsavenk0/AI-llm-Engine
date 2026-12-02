@@ -242,6 +242,14 @@ final class Backend: @unchecked Sendable {
 
     func encoded(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? s }
 
+    /// Dedicated session for SSE agent streams so Auto mode and indefinite command-approval waits never time out.
+    private lazy var streamSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 86400
+        cfg.timeoutIntervalForResource = 0
+        return URLSession(configuration: cfg)
+    }()
+
     /// Streams the agent's events for one user turn. Cancelling the consuming task closes the connection,
     /// which the backend notices (and abandons any pending approval).
     func agent(messages: [[String: String]], attachments: [String], inline: [[String: String]] = [],
@@ -263,8 +271,8 @@ final class Backend: @unchecked Sendable {
             let task = Task {
                 do {
                     var r = try request.get()
-                    r.timeoutInterval = 3600
-                    let (bytes, resp) = try await URLSession.shared.bytes(for: r)
+                    r.timeoutInterval = 86400
+                    let (bytes, resp) = try await self.streamSession.bytes(for: r)
                     if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
                         var data = Data()
                         for try await b in bytes { data.append(b) }

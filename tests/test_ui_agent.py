@@ -1026,3 +1026,60 @@ class TestStuckAgent(Base):
         self.assertEqual(res["summary"], "Summary of findings.")
         self.assertEqual(res["folded"], 2)
         self.assertFalse(os.path.exists(ctx_path))
+
+    def test_auto_mode_does_not_stop_at_max_steps_and_waits_for_dangerous_command(self):
+        # Even if MAX_STEPS is 2, auto mode continues past it and pauses only for dangerous commands.
+        ScriptedEngine.script = [
+            [call(1, "list_dir", {"path": "."})],
+            [call(2, "list_dir", {"path": "src"})],
+            [call(3, "run", {"command": "rm -rf /tmp/fake-auto-test"})],
+            [text("Finished cleanly after decision.")],
+        ]
+        seen_approvals = []
+
+        def on_event(ev, run_id):
+            if ev["type"] == "approval":
+                seen_approvals.append(ev)
+                self.answer(run_id, "approval", ev["id"], approve=False)
+
+        with mock.patch.object(agentloop, "MAX_STEPS", 2):
+            ev = self.agent("run all steps", mode="auto", react=on_event)
+        self.assertEqual(ev[-1]["type"], "done")
+        self.assertEqual(len(seen_approvals), 1)
+        self.assertEqual(seen_approvals[0]["kind"], "run")
+        self.assertIn("rm -rf", seen_approvals[0]["command"])
+        self.assertIn("declined", [m["content"] for m in ScriptedEngine.seen[-1]["messages"] if m["role"] == "tool"][-1])
+
+    def test_auto_mode_recovers_from_same_calls_loop(self):
+        ScriptedEngine.script = [
+            [call(1, "list_dir", {"path": "."})],
+            [call(2, "list_dir", {"path": "."})],
+            [call(3, "list_dir", {"path": "."})],
+            [call(4, "edit_file", {"path": "src/app.py", "old": "return 1", "new": "return 2"})],
+            [text("Fixed.")],
+        ]
+        ev = self.agent("fix it", mode="auto")
+        self.assertEqual(ev[-1]["type"], "done")
+        self.assertIn("return 2", self.read("src/app.py"))
+
+    def test_new_gemma_russian_narrations_are_nudged(self):
+        self.assertTrue(agentloop._looks_like_unexecuted_action(
+            "Я продолжу чтение index.html, фокусируясь на логике запуска модуля."
+        ))
+        self.assertTrue(agentloop._looks_like_unexecuted_action(
+            "**Следующий шаг:** Прочитать оставшуюся часть файла."
+        ))
+        self.assertTrue(agentloop._looks_like_unexecuted_action(
+            "Я продолжу чтение index.html.\n```js\nfunction f() {}\n```"
+        ))
+
+    def test_context_clear_endpoint_deletes_ssd_context_file(self):
+        ScriptedEngine.script = [[text("Done.")]]
+        self.agent("inspect", chat_id="chat-clear-1")
+        ctx_path = os.path.join(self.root, ".llm", "context", "chat-clear-1.json")
+        self.assertTrue(os.path.isfile(ctx_path))
+        code, res = self.post("/api/context/clear", {"chat_id": "chat-clear-1"})
+        self.assertEqual(code, 200)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["removed"])
+        self.assertFalse(os.path.exists(ctx_path))

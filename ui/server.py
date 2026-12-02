@@ -889,17 +889,28 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 return False
 
-        run = agentloop.Run(alive)
-        agentloop.RUNS[run.id] = run
+        write_lock = threading.Lock()
         self._headers(200, "text/event-stream; charset=utf-8", extra={"Connection": "close"})
         self.close_connection = True
 
         def emit(ev):
             try:
-                self.wfile.write(b"data: " + json.dumps(ev, ensure_ascii=False).encode() + b"\n\n")
-                self.wfile.flush()
+                with write_lock:
+                    self.wfile.write(b"data: " + json.dumps(ev, ensure_ascii=False).encode() + b"\n\n")
+                    self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError):
                 run.cancel()
+
+        def send_keepalive():
+            try:
+                with write_lock:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                run.cancel()
+
+        run = agentloop.Run(alive, keepalive=send_keepalive)
+        agentloop.RUNS[run.id] = run
 
         try:
             emit({"type": "run", "id": run.id})
@@ -1119,8 +1130,6 @@ class Handler(BaseHTTPRequestHandler):
         keep = compact.KEEP_USER_TURNS if raw_keep is None else max(0, min(6, int(raw_keep)))
         msgs = [{"role": "system", "content": "-"}] + history
         cut = len(msgs) if keep == 0 else compact._tail_start(msgs, keep)
-        if cut <= 1 and len(history) >= 2:
-            cut = len(msgs)
         if cut <= 1:
             return self._json(200, {"summary": "", "folded": 0})
         summary = agentloop.complete(self.server.endpoint, [
@@ -1129,6 +1138,16 @@ class Handler(BaseHTTPRequestHandler):
             from harness import memory as _mem
             _mem.clear_context(P.root, str(body["chat_id"]))
         return self._json(200, {"summary": summary, "folded": cut - 1})
+
+    def api_context_clear(self, P, q, body):
+        """{chat_id?, all?} → {ok, removed}: removes persistent SSD working context for a chat (or all chats)."""
+        from harness import memory as _mem
+        if body.get("all"):
+            return self._json(200, {"ok": True, "removed": _mem.clear_all_contexts(P.root)})
+        chat_id = str(body.get("chat_id") or "").strip()
+        if not chat_id:
+            raise ValueError("chat_id is required")
+        return self._json(200, {"ok": True, "removed": _mem.clear_context(P.root, chat_id)})
 
     def api_chat(self, P, q, body):
         messages = body.get("messages") or []

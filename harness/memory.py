@@ -258,5 +258,22 @@ def clear_context(root, chat_id):
     if p and os.path.exists(p):
         try:
             os.remove(p)
+            return True
         except OSError:
             pass
+    return False
+
+
+def clear_all_contexts(root):
+    folder = os.path.join(root, CONTEXT_DIR)
+    if not os.path.isdir(folder):
+        return 0
+    removed = 0
+    for name in os.listdir(folder):
+        if name.endswith(".json"):
+            try:
+                os.remove(os.path.join(folder, name))
+                removed += 1
+            except OSError:
+                pass
+    return removed

@@ -75,10 +75,11 @@ CATEGORY = {"list_dir": "explore", "search": "search", "read_file": "read", "edi
 
 
 class Run:
-    def __init__(self, alive=None):
+    def __init__(self, alive=None, keepalive=None):
         self.id = secrets.token_hex(6)
         self.cancelled = False
         self.alive = alive or (lambda: True)     # False once the client has gone away
+        self.keepalive = keepalive
         self._answers = {}
         self._cv = threading.Condition()
 
@@ -92,15 +93,29 @@ class Run:
             self.cancelled = True
             self._cv.notify_all()
 
-    def wait(self, key, timeout=WAIT_SECONDS):
+    def wait(self, key, timeout=None):
         waited = 0.0
-        with self._cv:
-            while key not in self._answers and not self.cancelled and waited < timeout:
+        last_keepalive = time.monotonic()
+        while True:
+            with self._cv:
+                if key in self._answers:
+                    return self._answers.pop(key, None)
+                if self.cancelled or (timeout is not None and waited >= timeout):
+                    return self._answers.pop(key, None)
                 self._cv.wait(0.5)
                 waited += 0.5
                 if not self.alive():             # nothing is written while waiting, so a closed tab is
                     self.cancelled = True        # only noticed by looking at the connection itself
-            return self._answers.pop(key, None)
+                    return self._answers.pop(key, None)
+                if key in self._answers:
+                    return self._answers.pop(key, None)
+            now = time.monotonic()
+            if self.keepalive is not None and now - last_keepalive >= 15.0:
+                last_keepalive = now
+                try:
+                    self.keepalive()
+                except Exception:
+                    pass
 
 
 RUNS = {}
@@ -1048,8 +1063,9 @@ def _previous_answer(messages):
 _ACTION_INTENT_RE = re.compile(
     r"(?:перечитаю|прочитаю|обновлю|исправлю|отредактирую|изменю|запущу|выполню|проверю|начинаю|"
     r"внесу\s+изменения|создам\s+файл|удалю|вырежу|посмотрю\s+файл|открою\s+файл|"
-    r"я\s+(?:ищу|использую\s+поиск|продолжаю(?:\s+\w+)?|проверю|прочитаю|найду|открою|изменю|начинаю(?:\s+\w+)?)|"
-    r"ища\s+(?:тело|функц|код|файл)|мой\s+следующий\s+(?:ход|шаг)\s*:|следующий\s+шаг\s*:|далее\s+я|"
+    r"я\s+(?:ищу|использую\s+поиск|продолжаю(?:\s+\w+)?|продолжу(?:\s+\w+)?|проверю|прочитаю|найду|открою|изменю|начинаю(?:\s+\w+)?)|"
+    r"\bищу\s+(?:тело|функц|логик|код|файл|место|строк)|ища\s+(?:тело|функц|логик|код|файл)|"
+    r"(?:мой\s+)?\*?\*?следующий\s+(?:ход|шаг)\*?\*?\s*:|далее\s+я|"
     r"теперь\s+я\s+(?:прочитаю|найду|изменю|исправлю|проверю|открою|поищу)|"
     r"мне\s+нужно\s+(?:проверить|прочитать|найти|изменить|открыть|изучить|посмотреть)|"
     r"\blet\s+me\s+(?:read|check|edit|update|fix|run|inspect|open|look|search|find|list)\b|"
@@ -1093,12 +1109,14 @@ def _looks_like_unexecuted_action(text):
     t = (text or "").strip()
     if not t:
         return False
-    # Check the trailing narrative after any closed code block; never nudge an unclosed code fence.
+    # Never nudge an unclosed code fence; for balanced fences check trailing text and fallback to intro before fence.
     if "```" in t:
         parts = t.split("```")
         if len(parts) % 2 == 0:
             return False
-        t = parts[-1].strip()
+        trailing = parts[-1].strip()
+        intro = parts[0].strip()
+        t = trailing or intro
         if not t:
             return False
     tail = t[-600:]
@@ -1280,11 +1298,14 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
     just_approved_plan = False
     nudges = 0
     MAX_NUDGES = 5
+    max_nudges = 10 if tools.mode == "auto" else MAX_NUDGES
     read_only_streak = 0
     edits_made = 0
+    auto_loop_recoveries = 0
+    auto_fail_recoveries = 0
     from harness import guard as loopguard   # (`guard` below: the echo check)
     recent, fails = [], loopguard.Failures()   # the same call again and again; the same tool failing on one target
-    limit, step = MAX_STEPS, -1
+    limit, step = (None if tools.mode == "auto" else MAX_STEPS), -1
 
     def _persist():
         if on_save is None:
@@ -1298,7 +1319,7 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
             pass
 
     try:
-        while step + 1 < limit:
+        while not run.cancelled and (limit is None or step + 1 < limit):
             step += 1
             _prune_old_tool_outputs(convo)
             content, calls, held = [], [], []
@@ -1402,13 +1423,18 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
                     and _is_edit_or_continue_request(last_user_text)
                     and not _looks_like_finished_or_question(msg["content"])
                 )
-                if (not lite and tools.mode != "plan" and nudges < MAX_NUDGES
+                if (not lite and tools.mode != "plan" and nudges < max_nudges
                         and (just_approved_plan or _looks_like_unexecuted_action(msg["content"]) or mid_task_pause)):
                     nudges += 1
                     just_approved_plan = False
                     convo.append(msg)
-                    convo.append({"role": "user",
-                                  "content": "Do not narrate next steps or invent tool output. Call the next tool (search, read_file, edit_file, write_file, or run) right now to continue automatically."})
+                    if "```" in msg["content"] and edits_made == 0:
+                        nudge_text = ("Do not paste code blocks in chat or invent file contents. Use search/read_file to "
+                                      "inspect the real code, then apply the change directly with edit_file or write_file right now.")
+                    else:
+                        nudge_text = ("Do not narrate next steps or invent code/tool output. Call the next real tool "
+                                      "(search, read_file, edit_file, write_file, or run) right now to continue automatically.")
+                    convo.append({"role": "user", "content": nudge_text})
                     continue
                 convo.append(msg)
                 return True
@@ -1438,6 +1464,15 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
                       "args": shown_args})
                 key = loopguard.call_key(name, args)
                 if loopguard.same_calls(recent, key):
+                    if tools.mode == "auto" and auto_loop_recoveries < 2:
+                        auto_loop_recoveries += 1
+                        recent.clear()
+                        err = ("error: repeated identical call blocked — you already ran this exact call; do NOT repeat "
+                               "it. Change approach, edit the file directly, or ask_user if blocked.")
+                        emit({"type": "tool_result", "id": c["id"], "name": name, "ok": False,
+                              "summary": _short(err, 160), "output": err})
+                        convo.append({"role": "tool", "tool_call_id": c["id"], "content": err})
+                        continue
                     for rest in msg["tool_calls"][msg["tool_calls"].index(c):]:
                         convo.append({"role": "tool", "tool_call_id": rest["id"],
                                       "content": "error: the same call came three times in a row; stopped"})
@@ -1451,6 +1486,20 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
                     edits_made += 1
                 streak = fails.record(name, args, failed)
                 if streak >= loopguard.STOP_FAILS:
+                    target = (fails.key[1] if fails.key else "") or "the same target"
+                    if tools.mode == "auto" and auto_fail_recoveries < 1:
+                        auto_fail_recoveries += 1
+                        fails = loopguard.Failures()
+                        redirect = result + (
+                            f"\n\n[AUTO RECOVERY: {name} failed {streak} times on {target}. Stop retrying the exact "
+                            f"same failing call; inspect the file cleanly with read_file/search or try a completely "
+                            f"different approach.]"
+                        )
+                        emit({"type": "tool_result", "id": c["id"], "name": name, "ok": False,
+                              "summary": _short(result.split("\n", 1)[0], 160),
+                              "output": _short(redirect, 4000)})
+                        convo.append({"role": "tool", "tool_call_id": c["id"], "content": redirect})
+                        continue
                     emit({"type": "tool_result", "id": c["id"], "name": name, "ok": False,
                           "summary": _short(result.split("\n", 1)[0], 160),
                           "output": _short(result, 4000)})
@@ -1458,7 +1507,7 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
                     for rest in msg["tool_calls"][msg["tool_calls"].index(c) + 1:]:
                         convo.append({"role": "tool", "tool_call_id": rest["id"], "content": "not run: the turn was stopped"})
                     emit({"type": "error", "message": f"{name} failed {streak} times in a row on "
-                                                      f"{fails.key[1] or 'the same target'}, so the assistant was stopped "
+                                                      f"{target}, so the assistant was stopped "
                                                       f"instead of retrying. The last error: {_short(result, 300)}"})
                     return False
                 if streak >= loopguard.WARN_FAILS:
@@ -1470,7 +1519,7 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
                     result += ("\n\n[You have explored enough — stop calling exploration tools and present your concise "
                                "numbered plan now so the user can approve it and editing can begin.]")
                 convo.append({"role": "tool", "tool_call_id": c["id"], "content": result})
-                if name in tools.browser_tools:
+                if name in tools.browser_tools and limit is not None:
                     limit = max(limit, MAX_STEPS_BROWSER)
                 if run.cancelled:
                     return True

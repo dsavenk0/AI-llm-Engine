@@ -529,5 +529,22 @@ eq(choice.badge(libraryNames: [2: "Manuals"]), "2", "library + own documents →
 choice.keepOnly(existing: [])
 eq(choice.libraries, [], "deleted libraries drop out of the choice")
 
+// ── composer slash commands & @ file mention autocomplete
+eq(ComposerAutocomplete.detect(in: "/com"), .slash(query: "com"), "slash trigger matches partial command")
+eq(ComposerAutocomplete.detect(in: "  /"), .slash(query: ""), "bare slash shows all commands")
+check(ComposerAutocomplete.detect(in: "/compact now") == nil, "slash command with arguments hides popup")
+eq(ComposerAutocomplete.detect(in: "fix @src/Ap"), .mention(query: "src/Ap", startOffset: 4), "at mention trigger at tail")
+check(ComposerAutocomplete.detect(in: "foo@bar") == nil, "embedded @ inside email/word does not trigger file picker")
+check(ComposerAutocomplete.detect(in: "check @App.swift please") == nil, "at mention closes once space follows")
+eq(ComposerAutocomplete.matchCommands("comp").first?.id, "/compact", "matchCommands finds /compact")
+eq(ComposerAutocomplete.matchCommands("clear").first?.id, "/clear", "matchCommands finds /clear")
+let sampleFiles = ["README.md", "packages/pineapple-ui/prototype/index.html", "packages/pineapple-ui/prototype/nano-api.js", "src/App.swift"]
+eq(ComposerAutocomplete.matchFiles("", in: sampleFiles, activePath: "src/App.swift").first, "src/App.swift",
+   "empty @ query puts active file first")
+eq(ComposerAutocomplete.matchFiles("index", in: sampleFiles, activePath: nil).first,
+   "packages/pineapple-ui/prototype/index.html", "basename match ranks prototype/index.html first")
+eq(ComposerAutocomplete.replaceMention(in: "check @ind", startOffset: 6, with: "packages/pineapple-ui/prototype/index.html"),
+   "check @packages/pineapple-ui/prototype/index.html ", "replaceMention inserts path and trailing space")
+
 print("swift logic: \(checks - failures)/\(checks) checks passed")
 exit(failures == 0 ? 0 : 1)

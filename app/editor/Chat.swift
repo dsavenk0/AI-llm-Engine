@@ -13,12 +13,12 @@ struct ApprovalInfo: Codable, Equatable {
     var isCommandLike: Bool { kind == "run" || kind == "serve" || kind == "open" }
     var title: String {
         switch kind {
-        case "run": return "Run a command?"
-        case "serve": return "Start a server in the background?"
-        case "open": return "Open a page outside this Mac?"
-        case "plan": return "Proceed with this plan?"
-        case "write": return "Write \(path ?? "")?"
-        default: return "Edit \(path ?? "")?"
+        case "run": return L("Run a command?", "Выполнить команду?")
+        case "serve": return L("Start a server in the background?", "Запустить сервер в фоне?")
+        case "open": return L("Open a page outside this Mac?", "Открыть внешнюю страницу?")
+        case "plan": return L("Proceed with this plan?", "Выполнить этот план?")
+        case "write": return L("Write \(path ?? "")?", "Записать \(path ?? "")?")
+        default: return L("Edit \(path ?? "")?", "Изменить \(path ?? "")?")
         }
     }
     var icon: String {
@@ -390,16 +390,66 @@ final class ChatStore: ObservableObject {
         currentID = s.id
     }
 
+    /// Removes `.llm/context/<safe_id>.json` from disk immediately and via the backend endpoint.
+    private func clearSSDContext(chatID: String) {
+        let trimmed = chatID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !rootPath.isEmpty {
+            let safe = String(trimmed.map { ch -> Character in
+                let ok = ch.isASCII && (ch.isLetter || ch.isNumber || ch == "." || ch == "_" || ch == "-")
+                return ok ? ch : "_"
+            }.prefix(100))
+            if !safe.isEmpty {
+                let p = URL(fileURLWithPath: rootPath)
+                    .appendingPathComponent(".llm/context/\(safe).json")
+                try? FileManager.default.removeItem(at: p)
+            }
+        }
+        Task { try? await self.ws.backend.post("/api/context/clear", body: ["chat_id": trimmed]) }
+    }
+
     func delete(_ id: UUID) {
         if let target = sessions.first(where: { $0.id == id }) {
             if target.knowledgeChat {
                 Task { await KnowledgeStore.shared.forgetChat(id.uuidString) }   // its own documents leave the index
             }
             try? FileManager.default.removeItem(at: sharedURL(for: target))
+            clearSSDContext(chatID: id.uuidString)
+            if target.sharedID != id.uuidString { clearSSDContext(chatID: target.sharedID) }
+        } else {
+            clearSSDContext(chatID: id.uuidString)
         }
         sessions.removeAll { $0.id == id }
         if currentID == id { currentID = sessions.first?.id; if currentID == nil { newChat() } }
         save(mirrorCurrent: false)
+    }
+
+    func clearChat(_ id: UUID) {
+        guard let i = sessions.firstIndex(where: { $0.id == id }) else { return }
+        if currentID == id && busy { stop() }
+        let target = sessions[i]
+        if target.knowledgeChat {
+            Task { await KnowledgeStore.shared.forgetChat(id.uuidString) }
+        }
+        try? FileManager.default.removeItem(at: sharedURL(for: target))
+        clearSSDContext(chatID: id.uuidString)
+        if target.sharedID != id.uuidString { clearSSDContext(chatID: target.sharedID) }
+        sessions[i].items = []
+        sessions[i].lastModel = nil
+        sessions[i].title = "New chat"
+        sessions[i].updated = Date()
+        if currentID == id {
+            queuedMessages.removeAll()
+            pendingResetContext = true
+            liveTPS = nil
+            liveTokens = 0
+        }
+        save(mirrorCurrent: false)
+        ws.say(L("Chat and SSD context cleared", "Чат и SSD-контекст очищены"))
+    }
+
+    func clearCurrentChat() {
+        if let id = currentID { clearChat(id) }
     }
 
     func rename(_ id: UUID, to title: String) {
@@ -605,14 +655,20 @@ final class ChatStore: ObservableObject {
         lastActivityKind = nil
     }
 
+    var pendingApproval: ChatItem? {
+        items.last { $0.kind == .approval && $0.resolved == nil && $0.approval != nil }
+    }
+
     /// What the model/agent is doing right now — shown next to the spinner so a long prefill or tool call
     /// is visibly alive rather than a silent spinning wheel.
     var liveStatus: (text: String, fraction: Double?) {
         if let engBusy = ws.engineBusy { return (engBusy, nil) }
+        if let pending = pendingApproval, let a = pending.approval {
+            return (a.isCommandLike
+                    ? L("Waiting for command approval…", "Жду подтверждения команды…")
+                    : L("Waiting for your approval…", "Жду подтверждения…"), nil)
+        }
         if let last = current?.items.last {
-            if last.kind == .approval, last.resolved == nil {
-                return (L("Waiting for your approval…", "Жду подтверждения…"), nil)
-            }
             if last.kind == .question, last.resolved == nil {
                 return (L("Waiting for your answer…", "Жду вашего ответа…"), nil)
             }
@@ -1148,10 +1204,11 @@ struct ChatRowMenu: View {
     let id: UUID
     var body: some View {
         Menu {
-            Button("Rename…") { store.promptRename(id) }
-            Button("Delete…") { store.confirmDelete(id) }
+            Button(L("Rename…", "Переименовать…")) { store.promptRename(id) }
+            Button(L("Clear chat", "Очистить чат")) { store.clearChat(id) }
+            Button(L("Delete…", "Удалить…")) { store.confirmDelete(id) }
         } label: { Image(systemName: "ellipsis").foregroundColor(.secondary) }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Rename or delete this chat")
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Rename, clear, or delete this chat")
     }
 }
 
@@ -1161,7 +1218,7 @@ struct ChatSwitcher: View {
     var body: some View {
         HStack(spacing: 6) {
             Menu {
-                Button("New chat") { store.newChat() }
+                Button(L("New chat", "Новый чат")) { store.newChat() }
                 Divider()
                 ForEach(store.sessions.sorted { $0.updated > $1.updated }.prefix(15)) { s in
                     Button { store.currentID = s.id } label: {
@@ -1170,8 +1227,9 @@ struct ChatSwitcher: View {
                 }
                 if let id = store.currentID {
                     Divider()
-                    Button("Rename this chat…") { store.promptRename(id) }
-                    Button("Delete this chat…") { store.confirmDelete(id) }
+                    Button(L("Rename this chat…", "Переименовать чат…")) { store.promptRename(id) }
+                    Button(L("Clear this chat", "Очистить этот чат")) { store.clearChat(id) }
+                    Button(L("Delete this chat…", "Удалить чат…")) { store.confirmDelete(id) }
                 }
             } label: {
                 HStack(spacing: 4) {
@@ -1312,6 +1370,12 @@ struct ChatModuleView: View {
                     .onChange(of: store.busy) { busy in
                         if atBottom && busy { DispatchQueue.main.async { scrollToBottom(proxy) } }
                     }
+                    .onChange(of: store.pendingApproval?.id) { id in
+                        if id != nil {
+                            atBottom = true
+                            DispatchQueue.main.async { scrollToBottom(proxy, animated: true) }
+                        }
+                    }
 
                     if !atBottom && !store.items.isEmpty {
                         Button {
@@ -1332,6 +1396,11 @@ struct ChatModuleView: View {
                         .help(L("Scroll to bottom", "Прокрутить вниз"))
                     }
                 }
+            }
+            if let item = store.pendingApproval, let a = item.approval {
+                PendingApprovalBanner(item: item, a: a, store: store)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 6)
             }
             Divider()
             Composer(ws: ws, store: store, draft: $ws.draft)
@@ -2205,19 +2274,22 @@ struct ApprovalCard: View {
                 DiffView(lines: LineDiff.diff(old: a.old ?? "", new: a.new ?? ""))
             }
             if let r = item.resolved {
-                let label = a.isPlanApproval ? (r == "Approved" ? "Proceeding" : "Revising") : r
+                let label = a.isPlanApproval ? (r == "Approved" ? L("Proceeding", "Выполняю") : L("Revising", "Пересмотр")) : r
                 Label(label, systemImage: r == "Approved" ? "checkmark.circle" : "xmark.circle")
                     .foregroundColor(r == "Approved" ? .green : .secondary)
             } else if a.isPlanApproval {
                 HStack {
-                    Button("Proceed") { store.decide(item, approve: true) }.keyboardShortcut(.return, modifiers: .command)
-                    Button("Revise") { store.decide(item, approve: false) }.keyboardShortcut(.escape, modifiers: [])
+                    Button(L("Proceed", "Выполнить план")) { store.decide(item, approve: true) }.keyboardShortcut(.return, modifiers: .command)
+                    Button(L("Revise", "Пересмотреть")) { store.decide(item, approve: false) }.keyboardShortcut(.escape, modifiers: [])
                 }
             } else {
                 HStack {
-                    Button("Approve") { store.decide(item, approve: true) }.keyboardShortcut(.return, modifiers: .command)
-                        .tint(a.dangerous == nil ? .accentColor : .red)
-                    Button("Reject") { store.decide(item, approve: false) }.keyboardShortcut(.escape, modifiers: [])
+                    Button(a.isCommandLike ? L("Run", "Выполнить") : L("Approve", "Подтвердить")) {
+                        store.decide(item, approve: true)
+                    }
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .tint(a.dangerous == nil ? .accentColor : .red)
+                    Button(L("Reject", "Отклонить")) { store.decide(item, approve: false) }.keyboardShortcut(.escape, modifiers: [])
                 }
             }
         }
@@ -2227,6 +2299,51 @@ struct ApprovalCard: View {
             let copyText = a.isCommandLike ? (a.command ?? a.title) : (a.new ?? a.title)
             Button { CopyButton.copy(copyText) } label: { Label(L("Copy", "Копировать"), systemImage: "doc.on.doc") }
         }
+    }
+}
+
+/// Sticky approval bar kept directly above the composer so a pending command confirmation in Auto mode
+/// is immediately visible and actionable even if the chat is scrolled up.
+private struct PendingApprovalBanner: View {
+    let item: ChatItem
+    let a: ApprovalInfo
+    @ObservedObject var store: ChatStore
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: a.icon).foregroundColor(a.dangerous == nil ? Palette.yellow : .red)
+                Text(a.title).font(.callout.weight(.semibold))
+                if let d = a.dangerous {
+                    Text("⚠ \(d)").font(.caption.weight(.semibold)).foregroundColor(.red).lineLimit(1)
+                }
+                Spacer()
+                Button(L("Reject", "Отклонить")) { store.decide(item, approve: false) }
+                    .buttonStyle(.bordered)
+                Button(a.isCommandLike ? L("Run", "Выполнить") : (a.isPlanApproval ? L("Proceed", "Выполнить план") : L("Approve", "Подтвердить"))) {
+                    store.decide(item, approve: true)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(a.dangerous == nil ? Palette.accent : .red)
+            }
+            if let cmd = a.command, !cmd.isEmpty {
+                Text(cmd)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .lineLimit(3)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(6)
+                    .background(Color.black.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+            } else if let p = a.path, !p.isEmpty {
+                Text(p)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .lineLimit(1)
+                    .foregroundColor(.secondary)
+            }
+        }
+        .padding(10)
+        .background(Palette.yellow.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke((a.dangerous == nil ? Palette.yellow : Color.red).opacity(0.45)))
     }
 }
 
@@ -2290,8 +2407,9 @@ struct SessionsModuleView: View {
                     }
                     .tag(s.id)
                     .contextMenu {
-                        Button("Rename…") { store.promptRename(s.id) }
-                        Button("Delete…") { store.confirmDelete(s.id) }
+                        Button(L("Rename…", "Переименовать…")) { store.promptRename(s.id) }
+                        Button(L("Clear chat", "Очистить чат")) { store.clearChat(s.id) }
+                        Button(L("Delete…", "Удалить…")) { store.confirmDelete(s.id) }
                     }
                 }
             }.listStyle(.sidebar).scrollContentBackground(.hidden)

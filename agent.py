@@ -1117,6 +1117,8 @@ class Agent:
                                      "on.").format(name=name, n=streak)))
                         return
                 self.show_shots()
+            if self.auto and not self.batch and self.max_steps == MAX_STEPS:
+                continue
             self.say(Y(T("{n} steps so far.").format(n=steps)))
             try:
                 go_on = not self.batch and sys.stdin.isatty() and self.ask(T("Keep going?"), False)

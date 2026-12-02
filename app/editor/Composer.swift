@@ -105,19 +105,28 @@ final class ComposerNSTextView: NSTextView {
     var onImage: ((NSImage) -> Void)?
     var onFiles: (([URL]) -> Void)?
     var onCycleMode: (() -> Void)?
+    var onMoveSelection: ((Int) -> Bool)?
+    var onAcceptSelection: (() -> Bool)?
+    var onDismissPopup: (() -> Bool)?
     var placeholder = ""
 
     override func keyDown(with e: NSEvent) {
-        if e.keyCode == 48, e.modifierFlags.intersection([.shift, .option, .control, .command]) == .shift {
-            onCycleMode?()                                    // Shift+Tab: the next mode
-            return
-        }
-        let isReturn = e.keyCode == 36 || e.keyCode == 76
-        if isReturn, !hasMarkedText() {                       // not while an input method is composing
+        if !hasMarkedText() {
             let mods = e.modifierFlags.intersection([.shift, .option, .control, .command])
-            if mods.isEmpty || mods == .command { onSend?(); return }
-            insertNewlineIgnoringFieldEditor(nil)             // Shift+Enter / Option+Enter: a new line
-            return
+            if e.keyCode == 53, onDismissPopup?() == true { return }         // Escape: close / or @ popup
+            if mods.isEmpty && e.keyCode == 125, onMoveSelection?(1) == true { return }   // Down arrow
+            if mods.isEmpty && e.keyCode == 126, onMoveSelection?(-1) == true { return }  // Up arrow
+            if e.keyCode == 48 {
+                if mods == .shift { onCycleMode?(); return }                  // Shift+Tab: next mode
+                if mods.isEmpty, onAcceptSelection?() == true { return }      // Tab: accept / or @ selection
+            }
+            let isReturn = e.keyCode == 36 || e.keyCode == 76
+            if isReturn {
+                if mods.isEmpty, onAcceptSelection?() == true { return }      // Enter: accept popup item when open
+                if mods.isEmpty || mods == .command { onSend?(); return }
+                insertNewlineIgnoringFieldEditor(nil)                         // Shift+Enter / Option+Enter: new line
+                return
+            }
         }
         super.keyDown(with: e)
     }
@@ -155,6 +164,9 @@ struct ComposerTextView: NSViewRepresentable {
     var onImage: (NSImage) -> Void
     var onFiles: ([URL]) -> Void
     var onCycleMode: () -> Void = {}
+    var onMoveSelection: (Int) -> Bool = { _ in false }
+    var onAcceptSelection: () -> Bool = { false }
+    var onDismissPopup: () -> Bool = { false }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -192,10 +204,14 @@ struct ComposerTextView: NSViewRepresentable {
     }
 
     private func wire(_ tv: ComposerNSTextView, _ c: Coordinator) {
+        tv.placeholder = placeholder
         tv.onSend = { [weak c] in c?.parent.onSend() }
         tv.onImage = { [weak c] in c?.parent.onImage($0) }
         tv.onFiles = { [weak c] in c?.parent.onFiles($0) }
         tv.onCycleMode = { [weak c] in c?.parent.onCycleMode() }
+        tv.onMoveSelection = { [weak c] in c?.parent.onMoveSelection($0) ?? false }
+        tv.onAcceptSelection = { [weak c] in c?.parent.onAcceptSelection() ?? false }
+        tv.onDismissPopup = { [weak c] in c?.parent.onDismissPopup() ?? false }
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
@@ -287,22 +303,57 @@ struct Composer: View {
     @ObservedObject var store: ChatStore
     @Binding var draft: String
     @StateObject private var dictation = Dictation()
+    @State private var acIndex = 0
+    @State private var dismissedForDraft: String? = nil
 
     private var canSend: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    private var activeTrigger: ComposerTrigger? {
+        guard dismissedForDraft != draft else { return nil }
+        return ComposerAutocomplete.detect(in: draft)
+    }
+
+    private var slashMatches: [SlashCommand] {
+        guard case .slash(let q) = activeTrigger else { return [] }
+        return ComposerAutocomplete.matchCommands(q)
+    }
+
+    private var mentionMatches: [String] {
+        guard case .mention(let q, _) = activeTrigger else { return [] }
+        return ComposerAutocomplete.matchFiles(q, in: ws.allFiles, activePath: ws.activePath, limit: 8)
+    }
+
+    private var popupCount: Int {
+        switch activeTrigger {
+        case .slash: return slashMatches.count
+        case .mention: return mentionMatches.count
+        case nil: return 0
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             quickRepliesStrip
             queueStrip
             chips
-            ComposerTextView(text: $draft, placeholder: "Just chat, or describe a task…",
+            autocompletePopup
+            ComposerTextView(text: $draft,
+                             placeholder: L("Message, / for commands, @ for files…",
+                                            "Сообщение, / команды, @ файлы…"),
                              onSend: send, onImage: { addImage($0) }, onFiles: { addFiles($0) },
-                             onCycleMode: { store.mode = store.mode.next })
+                             onCycleMode: { store.mode = store.mode.next },
+                             onMoveSelection: moveAutocomplete,
+                             onAcceptSelection: acceptAutocomplete,
+                             onDismissPopup: dismissAutocomplete)
                 .frame(height: 74)
                 .help("Enter — send (or queue while busy) · Shift+Enter — new line · Shift+Tab — next mode")
                 .padding(4)
                 .background(Palette.field, in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Palette.hairline))
+                .onChange(of: draft) { newVal in
+                    acIndex = 0
+                    if dismissedForDraft != newVal { dismissedForDraft = nil }
+                }
             HStack(spacing: 12) {
                 Menu {
                     Button("File from disk…") { pickFiles(images: false) }
@@ -537,9 +588,214 @@ struct Composer: View {
         }.padding(.horizontal, 8).padding(.vertical, 3).background(Palette.accent.opacity(0.15), in: Capsule())
     }
 
+    @ViewBuilder
+    private var autocompletePopup: some View {
+        if let trigger = activeTrigger {
+            switch trigger {
+            case .slash:
+                let items = slashMatches
+                if !items.isEmpty {
+                    let selected = min(max(0, acIndex), items.count - 1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack {
+                            Text(L("Commands", "Быстрые команды")).font(.caption2.weight(.semibold)).foregroundColor(.secondary)
+                            Spacer()
+                            Text("↑↓ · Tab/Enter · Esc").font(.system(size: 10, design: .monospaced)).foregroundColor(.secondary.opacity(0.75))
+                        }
+                        .padding(.horizontal, 8).padding(.top, 4).padding(.bottom, 2)
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 2) {
+                                ForEach(Array(items.enumerated()), id: \.element.id) { idx, cmd in
+                                    Button { runSlashCommand(cmd) } label: {
+                                        HStack(spacing: 8) {
+                                            Image(systemName: cmd.icon)
+                                                .font(.system(size: 12))
+                                                .foregroundColor(idx == selected ? Palette.accent : .secondary)
+                                                .frame(width: 18)
+                                            Text(cmd.id)
+                                                .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                                                .foregroundColor(.primary)
+                                            Text(L(cmd.subtitleEn, cmd.subtitleRu))
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                                .lineLimit(1)
+                                            Spacer()
+                                        }
+                                        .padding(.horizontal, 8).padding(.vertical, 5)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(idx == selected ? Palette.accent.opacity(0.16) : Color.clear,
+                                                    in: RoundedRectangle(cornerRadius: 6))
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 4).padding(.bottom, 4)
+                        }
+                        .frame(maxHeight: 200)
+                    }
+                    .background(Palette.panel, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Palette.hairline))
+                }
+            case .mention(_, let startOffset):
+                let files = mentionMatches
+                if !files.isEmpty {
+                    let selected = min(max(0, acIndex), files.count - 1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack {
+                            Text(L("Attach project file", "Прикрепить файл проекта")).font(.caption2.weight(.semibold)).foregroundColor(.secondary)
+                            Spacer()
+                            Text("↑↓ · Tab/Enter · Esc").font(.system(size: 10, design: .monospaced)).foregroundColor(.secondary.opacity(0.75))
+                        }
+                        .padding(.horizontal, 8).padding(.top, 4).padding(.bottom, 2)
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 2) {
+                                ForEach(Array(files.enumerated()), id: \.element) { idx, path in
+                                    let fileName = (path as NSString).lastPathComponent
+                                    let folder = (path as NSString).deletingLastPathComponent
+                                    let already = ws.attachments.contains(path)
+                                    Button { pickMentionFile(path, startOffset: startOffset) } label: {
+                                        HStack(spacing: 8) {
+                                            Image(systemName: "doc.text")
+                                                .font(.system(size: 12))
+                                                .foregroundColor(idx == selected ? Palette.accent : .secondary)
+                                                .frame(width: 16)
+                                            Text(fileName)
+                                                .font(.system(size: 12.5, weight: .medium))
+                                                .foregroundColor(.primary)
+                                            if !folder.isEmpty {
+                                                Text(folder)
+                                                    .font(.system(size: 11, design: .monospaced))
+                                                    .foregroundColor(.secondary)
+                                                    .lineLimit(1)
+                                                    .truncationMode(.head)
+                                            }
+                                            Spacer()
+                                            if already {
+                                                Image(systemName: "checkmark.circle.fill")
+                                                    .font(.caption)
+                                                    .foregroundColor(Palette.accent)
+                                            }
+                                        }
+                                        .padding(.horizontal, 8).padding(.vertical, 5)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(idx == selected ? Palette.accent.opacity(0.16) : Color.clear,
+                                                    in: RoundedRectangle(cornerRadius: 6))
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 4).padding(.bottom, 4)
+                        }
+                        .frame(maxHeight: 200)
+                    }
+                    .background(Palette.panel, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Palette.hairline))
+                }
+            }
+        }
+    }
+
+    private func moveAutocomplete(_ delta: Int) -> Bool {
+        let n = popupCount
+        guard n > 0 else { return false }
+        acIndex = (acIndex + delta + n) % n
+        return true
+    }
+
+    private func dismissAutocomplete() -> Bool {
+        guard popupCount > 0 else { return false }
+        dismissedForDraft = draft
+        return true
+    }
+
+    private func acceptAutocomplete() -> Bool {
+        guard let trigger = activeTrigger else { return false }
+        switch trigger {
+        case .slash:
+            let items = slashMatches
+            guard !items.isEmpty else { return false }
+            let idx = min(max(0, acIndex), items.count - 1)
+            runSlashCommand(items[idx])
+            return true
+        case .mention(_, let startOffset):
+            let files = mentionMatches
+            guard !files.isEmpty else { return false }
+            let idx = min(max(0, acIndex), files.count - 1)
+            pickMentionFile(files[idx], startOffset: startOffset)
+            return true
+        }
+    }
+
+    private func pickMentionFile(_ path: String, startOffset: Int) {
+        ws.attach(path)
+        draft = ComposerAutocomplete.replaceMention(in: draft, startOffset: startOffset, with: path)
+        dismissedForDraft = nil
+        acIndex = 0
+    }
+
+    private func runSlashCommand(_ cmd: SlashCommand) {
+        draft = ""
+        dismissedForDraft = nil
+        acIndex = 0
+        switch cmd.id {
+        case "/compact":
+            store.compact()
+        case "/clear":
+            if let id = store.currentID { store.clearChat(id) }
+        case "/new":
+            store.newChat()
+        case "/auto":
+            store.mode = .auto
+            ws.say(L("Mode: Auto", "Режим: Auto"))
+        case "/plan":
+            store.mode = .plan
+            ws.say(L("Mode: Plan", "Режим: Plan"))
+        case "/manual":
+            store.mode = .manual
+            ws.say(L("Mode: Manual", "Режим: Manual"))
+        case "/web":
+            store.web.toggle()
+            ws.say(store.web ? L("Web search enabled", "Поиск в интернете включён")
+                             : L("Web search disabled", "Поиск в интернете выключен"))
+        case "/effort":
+            let pos = effortPositions
+            if pos.isEmpty {
+                ws.say(L("Current model does not support Effort switching",
+                         "Текущая модель не поддерживает переключение Effort"))
+            } else {
+                let current = EffortScale.position(think: store.think, effort: store.effort, among: pos)
+                let idx = pos.firstIndex(of: current) ?? 0
+                let next = pos[(idx + 1) % pos.count]
+                let s = EffortScale.setting(for: next)
+                store.think = s.think; store.effort = s.effort
+                ws.say("Effort: \(shortEffortLabel(next))")
+            }
+        case "/retry":
+            if store.canRetry { store.retry() }
+            else { ws.say(L("Nothing to retry", "Нечего повторять")) }
+        case "/stop":
+            store.stop()
+        case "/skills":
+            store.send("/skills")
+        case "/help":
+            let list = SlashCommands.all.map(\.id).joined(separator: "  ")
+            ws.say(L("Commands: \(list)  ·  Type @ to attach files",
+                     "Команды: \(list)  ·  Введите @ для прикрепления файлов"))
+        default:
+            break
+        }
+    }
+
     private func send() {
         guard canSend else { return }
         if dictation.listening { dictation.stop() }
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let exact = SlashCommands.all.first(where: { $0.id == trimmed }) {
+            runSlashCommand(exact)
+            return
+        }
         if store.busy {
             store.enqueue(draft)
             draft = ""
