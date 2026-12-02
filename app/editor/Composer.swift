@@ -333,6 +333,7 @@ struct Composer: View {
                         .background(Palette.field, in: Capsule()).overlay(Capsule().stroke(Palette.hairline))
                 }
                 contextButton
+                effortButton
                 modeButton
                 if store.busy {
                     if canSend {
@@ -434,15 +435,64 @@ struct Composer: View {
                 case .full: return Palette.magenta } }()
             Button { store.compact() } label: {
                 ZStack {
-                    Circle().stroke(Color.primary.opacity(0.18), lineWidth: 2.5)
+                    Circle().stroke(Color.primary.opacity(0.18), lineWidth: 2.5).frame(width: 17, height: 17)
                     Circle().trim(from: 0, to: max(0.02, f)).stroke(color, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
                         .rotationEffect(.degrees(-90))
+                        .frame(width: 17, height: 17)
                     if store.compacting { ProgressView().controlSize(.mini).scaleEffect(0.6) }
-                }.frame(width: 17, height: 17)
+                }
+                .frame(width: 24, height: 24)
+                .contentShape(Circle())
             }
             .buttonStyle(.plain).disabled(store.busy || store.compacting)
             .help("Context ≈ \(ContextMeter.short(used)) of \(ContextMeter.short(ws.engine?.context ?? 0)) tokens "
                   + "(\(Int((f * 100).rounded())) %). Click to compact the earlier conversation into a short note.")
+        }
+    }
+
+    private var effortPositions: [String] {
+        let levels = ws.remoteURL == nil ? (ws.engine?.efforts ?? []) : []
+        let thinking = ws.engine?.thinking_supported ?? false
+        return EffortScale.positions(levels: levels, supportsThinking: thinking)
+    }
+
+    private func shortEffortLabel(_ pos: String) -> String {
+        switch pos {
+        case "off": return L("Off", "Выкл")
+        case "on": return L("On", "Вкл")
+        case "low": return L("Low", "Низк")
+        case "medium": return L("Med", "Сред")
+        case "high": return L("High", "Выс")
+        case "xhigh": return "Max"
+        default: return pos.prefix(1).uppercased() + pos.dropFirst()
+        }
+    }
+
+    @ViewBuilder
+    private var effortButton: some View {
+        let pos = effortPositions
+        if !pos.isEmpty {
+            let current = EffortScale.position(think: store.think, effort: store.effort, among: pos)
+            let active = current != "off"
+            Button {
+                let idx = pos.firstIndex(of: current) ?? 0
+                let next = pos[(idx + 1) % pos.count]
+                let s = EffortScale.setting(for: next)
+                store.think = s.think
+                store.effort = s.effort
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "brain").font(.system(size: 11))
+                    Text(shortEffortLabel(current)).font(.caption.weight(.medium))
+                }
+                .foregroundColor(active ? Palette.accent : .secondary)
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .background(active ? Palette.accent.opacity(0.14) : Palette.field, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(active ? Palette.accent.opacity(0.4) : Palette.hairline))
+                .contentShape(RoundedRectangle(cornerRadius: 8))
+            }
+            .buttonStyle(.plain)
+            .help(L("Reasoning effort (click to cycle)", "Уровень размышлений / Effort (нажмите для переключения)"))
         }
     }
 
@@ -556,7 +606,7 @@ struct ModesPanel: View {
 
     private var positions: [String] {
         let levels = ws.remoteURL == nil ? (ws.engine?.efforts ?? []) : []
-        let thinking = ws.engine?.thinking_supported ?? true
+        let thinking = ws.engine?.thinking_supported ?? false
         return EffortScale.positions(levels: levels, supportsThinking: thinking)
     }
 
@@ -607,28 +657,43 @@ struct ModesPanel: View {
         .padding(8).frame(width: 340)
     }
 
+    private func effortLabel(_ p: String) -> String {
+        switch p {
+        case "off": return L("Off", "Выкл")
+        case "on": return L("On", "Вкл")
+        case "low": return L("Low", "Низк")
+        case "medium": return L("Med", "Сред")
+        case "high": return L("High", "Выс")
+        case "xhigh": return "Max"
+        default: return p.prefix(1).uppercased() + p.dropFirst()
+        }
+    }
+
     private var effortRow: some View {
         let pos = positions
         let current = EffortScale.position(think: store.think, effort: store.effort, among: pos)
-        return HStack(spacing: 10) {
+        return HStack(spacing: 8) {
             Image(systemName: "brain").frame(width: 22)
             Text("Effort")
-            Text("(\(current.prefix(1).uppercased() + current.dropFirst()))").foregroundColor(.secondary)
-            Spacer()
-            HStack(spacing: 10) {
+            Spacer(minLength: 4)
+            HStack(spacing: 4) {
                 ForEach(pos, id: \.self) { p in
+                    let selected = p == current
                     Button {
                         let s = EffortScale.setting(for: p)
                         store.think = s.think; store.effort = s.effort
                     } label: {
-                        Circle().fill(p == current ? Palette.accent : Color.primary.opacity(0.28))
-                            .frame(width: p == current ? 14 : 8, height: p == current ? 14 : 8)
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
+                        Text(effortLabel(p))
+                            .font(.caption.weight(selected ? .semibold : .regular))
+                            .foregroundColor(selected ? .white : .secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(selected ? Palette.accent : Color.clear, in: Capsule())
+                            .contentShape(Capsule())
                     }.buttonStyle(.plain).help(p == "off" ? "No reasoning" : "Reasoning: \(p)")
                 }
             }
-            .padding(.horizontal, 8).padding(.vertical, 2)
+            .padding(2)
             .background(Palette.field, in: Capsule())
             .overlay(Capsule().stroke(Palette.hairline))
         }

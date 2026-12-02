@@ -922,7 +922,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         cancelled = threading.Event()
         rid = created = None
 
-        def chunk(delta, finish=None, usage=None, stop_reason=None):
+        def chunk(delta, finish=None, usage=None, stop_reason=None, timings=None):
             choice = {"index": 0, "delta": delta, "finish_reason": finish}
             if stop_reason is not None:               # why the answer ended, when it is not a plain stop
                 choice["stop_reason"] = stop_reason
@@ -930,6 +930,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                  "choices": [choice]}
             if usage is not None:
                 c["usage"] = usage
+            if timings is not None:
+                c["timings"] = timings
             return c
 
         def send(obj):
@@ -965,10 +967,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._error(e.status, e.message, e.typ, e.code)
 
         finish, stop_reason, usage, calls = result["finish"], result["stop_reason"], result["usage"], result["calls"]
+        st = result.get("stats") or {}
+        timings_out = {
+            "decode_tps": st.get("decode_tps", 0),
+            "prefill_tps": st.get("prefill_tps", 0),
+            "completion_tokens": st.get("completion_tokens", 0),
+            "decode_s": st.get("decode_s", 0),
+        }
         if stream:
             if calls:
                 send(chunk({"tool_calls": [dict(c, index=i) for i, c in enumerate(calls)]}))
-            send(chunk({}, finish, stop_reason=stop_reason))
+            send(chunk({}, finish, stop_reason=stop_reason, timings=timings_out))
             if include_usage:
                 last = chunk({}, None, usage)
                 last["choices"] = []

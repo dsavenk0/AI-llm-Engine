@@ -127,13 +127,14 @@ class CompatEngine(DecodeLoop):
         # nothing). Reasons by default unless the template itself pre-fills an empty, closed think
         # block (Qwen3.5-0.8B does; Qwen3 leaves `<think>` to the model, so it thinks unless told not to).
         self.think_tags = self._think_tags(tpl)
-        self.supports_thinking = bool(self.think_tags or "enable_thinking" in tpl) if self.THINKS is None \
-            else self.THINKS
+        self.supports_thinking = bool(self.think_tags or "enable_thinking" in tpl or "reasoning_effort" in tpl) \
+            if self.THINKS is None else self.THINKS
         default_prompt = self._render_default([{"role": "user", "content": "hi"}])
         self.thinking_default = bool(self.supports_thinking and not (
             self.think_tags and default_prompt.rstrip().endswith(self.think_tags[1])))
         self.thinking = self.thinking_default if thinking is None else bool(thinking)
-        self.efforts = []
+        self.efforts = (["low", "medium", "high"] + (["xhigh"] if "xhigh" in tpl else [])) \
+            if "reasoning_effort" in tpl else []
 
         presets, self.sampling_source = sampling_presets({}, self.gen_cfg, fallback=GENERIC_SAMPLING)
         self.sampling = presets

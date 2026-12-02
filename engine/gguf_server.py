@@ -218,7 +218,10 @@ class Handler(BaseHTTPRequestHandler):
         return {"status": "ok", "backend": INNER.runtime, "model": ARGS.name, "model_path": ARGS.model,
                 "state": "awake" if INNER.running else "sleeping", "idle_sleep_min": ARGS.idle_sleep,
                 "context": ARGS.context_effective, "max_tokens": ARGS.max_tokens,
-                "thinking": False, "vision": bool(INNER.mmproj), "vision_capable": bool(INNER.mmproj),
+                "thinking": False,
+                "thinking_supported": bool(getattr(ARGS, "thinking_supported", False)),
+                "efforts": list(getattr(ARGS, "efforts", []) or []),
+                "vision": bool(INNER.mmproj), "vision_capable": bool(INNER.mmproj),
                 "busy": INNER.inflight > 0, "progress": None, "requests": STATS["requests"],
                 "format": ARGS.format_info}
 
@@ -367,6 +370,17 @@ def main(argv=None):
     ARGS.name = ARGS.name or os.path.splitext(os.path.basename(ARGS.model))[0].lower()
     ARGS.context_effective = ARGS.context or auto_context(info.get("context_length"), ram)
     ARGS.format_info = {"architecture": info["architecture"], "quant": info["quant"]}
+    try:
+        tpl = str(info.get("chat_template") or "")
+        arch = str(info.get("architecture") or "").lower()
+        ARGS.thinking_supported = bool(
+            "enable_thinking" in tpl or "reasoning_effort" in tpl
+            or "<|thought|>" in tpl or "<think>" in tpl or arch == "gemma4"
+        )
+        ARGS.efforts = (["low", "medium", "high"] + (["xhigh"] if "xhigh" in tpl else [])) if "reasoning_effort" in tpl else []
+    except Exception:
+        ARGS.thinking_supported = False
+        ARGS.efforts = []
     mmproj = None if ARGS.no_vision else (ARGS.mmproj or gguf.projector_for(ARGS.model))
     INNER = Inner(binary, ARGS.model, ARGS.context_effective, ARGS.name, mmproj, log_path=ARGS.inner_log or None,
                   speculative=not ARGS.no_speculative, runtime=runtime)

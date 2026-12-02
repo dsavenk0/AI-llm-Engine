@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -290,6 +291,11 @@ class Tools:
         self.vision = vision
         self.shots = []                           # screenshots taken in this step, for the model to look at
         self._seen_paths = {}                     # basename -> rel path seen/edited in this run
+        self._seen_reads = set()                  # (rel_path, start, end) already read cleanly in convo
+        self._seen_searches = {}                  # (pattern, rel_path, glob) -> short hit summary
+        self._files_read = []                     # ordered unique files inspected
+        self._files_edited = []                   # ordered unique files modified
+        self._findings = []                       # compact findings digest persisted on SSD
         self.browser, self.browser_tools = None, {}
         if browser:
             from harness import browse as _browse
@@ -496,6 +502,16 @@ class Tools:
                 break
         return "\n".join(out) or "(empty)"
 
+    def _add_finding(self, item):
+        s = _short(str(item or "").strip(), 200)
+        if not s:
+            return
+        if s in self._findings:
+            self._findings.remove(s)
+        self._findings.append(s)
+        if len(self._findings) > 25:
+            self._findings = self._findings[-25:]
+
     def _remember_path(self, full):
         if os.path.isfile(full):
             rel = self.P.rel(full)
@@ -566,16 +582,31 @@ class Tools:
                 e = len(lines)
         else:
             e = min(len(lines), _parse_line_no(end, len(lines)))
+        rel_norm = self.P.rel(full)
+        if rel_norm not in self._files_read:
+            self._files_read.append(rel_norm)
+        read_key = (rel_norm, int(s), int(e))
+        if read_key in self._seen_reads:
+            return (prefix + f"[Already read {rel_norm} lines {s}–{e} earlier in this conversation (unchanged). "
+                    f"Use the code already in context and proceed directly to edit_file/write_file.]")
+        self._seen_reads.add(read_key)
+        self._add_finding(f"read {rel_norm} L{s}–{e}")
         body = "\n".join(f"{i:5d}  {lines[i - 1]}" for i in range(s, e + 1)) or "(empty range)"
         if auto_capped:
             body += f"\n… [showing lines {s}–{e} of {len(lines)}; pass start/end to read another range]"
         return prefix + body
 
     def search(self, pattern, path=".", glob=None, **_):
-        _, resolved_path, note = self._resolve_read_path(path or ".")
+        full_target, resolved_path, note = self._resolve_read_path(path or ".")
+        norm_rel = "." if os.path.realpath(full_target) == self.P.root else self.P.rel(full_target)
+        skey = (str(pattern), norm_rel, str(glob or ""))
+        if skey in self._seen_searches:
+            return (f"[Already searched {pattern!r} in {norm_rel} earlier (unchanged): "
+                    f"{self._seen_searches[skey]}. Use those findings and proceed to edit_file/write_file.]")
         hits = self.P.search_hits(pattern, resolved_path, glob, limit=200)
         prefix = note or ""
         if not hits:
+            self._seen_searches[skey] = "(no matches)"
             return prefix + "(no matches)"
         out, per_file, omitted = [], {}, {}
         for p, n, text in hits:
@@ -591,6 +622,11 @@ class Tools:
             out.append(f"… (+{cnt} more in {p}; narrow pattern or use read_file)")
         if len(hits) >= 200 or len(out) >= 80:
             out.append("… (search capped — refine pattern or path)")
+        brief = "; ".join(f"{p}:{n}" for p, n, _ in hits[:3])
+        if len(hits) > 3:
+            brief += f" (+{len(hits) - 3} more)"
+        self._seen_searches[skey] = brief
+        self._add_finding(f"search {pattern!r} in {norm_rel} -> {brief}")
         return prefix + "\n".join(out)
 
     def edit_file(self, path, old, new, _call_id="", **_):
@@ -614,6 +650,12 @@ class Tools:
         if not self._approve(_call_id, "edit", path=self.P.rel(full), old=shown_old, new=shown_new):
             return "the user rejected this edit"
         self.P.write(path, updated)
+        rel_written = self.P.rel(full)
+        self._seen_reads = {r for r in self._seen_reads if r[0] != rel_written}
+        self._seen_searches.clear()
+        if rel_written not in self._files_edited:
+            self._files_edited.append(rel_written)
+        self._add_finding(f"edited {rel_written}")
         return (f"edited {path}" + (f" (the snippet matched when {how} was ignored)" if how else "")
                 + edits.report(path, text, updated))
 
@@ -631,6 +673,12 @@ class Tools:
             return "the user rejected this write"
         self.P.write(path, content)
         self._remember_path(full)
+        rel_written = self.P.rel(full)
+        self._seen_reads = {r for r in self._seen_reads if r[0] != rel_written}
+        self._seen_searches.clear()
+        if rel_written not in self._files_edited:
+            self._files_edited.append(rel_written)
+        self._add_finding(f"wrote {rel_written} ({len(content.splitlines())} lines)")
         return f"wrote {path} ({len(content.splitlines())} lines)" + edits.report(path, old, content, whole=True)
 
     def run_command(self, command, _call_id="", **_):
@@ -814,11 +862,12 @@ def as_endpoint(x):
 
 
 def _stream_chat(engine_port, messages, think, run, tools=None, effort=None):
-    """Yield ("content"|"reasoning", text) and finally ("calls", [tool calls]). Raises RuntimeError.
-    `engine_port` is a local port number or an Endpoint."""
+    """Yield ("content"|"reasoning"|"speed"|"truncated"|"note", val) and finally ("calls", [tool calls])."""
     ep = as_endpoint(engine_port)
     tool_list = TOOLS if tools is None else tools           # an empty list means no tools at all (lite mode)
     extra = {"reasoning_effort": effort} if effort and think else {}
+    if not ep.remote:
+        extra["stream_options"] = {"include_usage": True}
     if tool_list:
         extra["tools"] = tool_list
     req = urllib.request.Request(ep.chat_url, data=json.dumps(ep.payload(messages, think, **extra)).encode(),
@@ -834,6 +883,11 @@ def _stream_chat(engine_port, messages, think, run, tools=None, effort=None):
                            else "the model is not running — start it first (./llm start)")
     calls = []
     indexed_calls = {}
+    t_first_tok = None
+    chars_gen = 0
+    last_speed_emit = 0.0
+    exact_tps = None
+    exact_tokens = None
     try:
         for raw in r:
             if run.cancelled:
@@ -844,12 +898,36 @@ def _stream_chat(engine_port, messages, think, run, tools=None, effort=None):
             ev = json.loads(line[5:])
             if ev.get("error"):
                 raise RuntimeError(ev["error"].get("message", "model error"))
+            tim = ev.get("timings")
+            if isinstance(tim, dict):
+                dtps = tim.get("decode_tps") or tim.get("predicted_per_second")
+                if isinstance(dtps, (int, float)) and dtps > 0:
+                    exact_tps = float(dtps)
+                ntok = tim.get("completion_tokens") or tim.get("predicted_n")
+                if isinstance(ntok, int) and ntok > 0:
+                    exact_tokens = ntok
+            u = ev.get("usage")
+            if isinstance(u, dict) and isinstance(u.get("completion_tokens"), int) and u["completion_tokens"] > 0:
+                exact_tokens = u["completion_tokens"]
             for ch in ev.get("choices", []):
                 d = ch.get("delta", {})
+                chunk_chars = 0
                 if d.get("reasoning_content"):
+                    chunk_chars += len(d["reasoning_content"])
                     yield "reasoning", d["reasoning_content"]
                 if d.get("content"):
+                    chunk_chars += len(d["content"])
                     yield "content", d["content"]
+                if chunk_chars:
+                    now = time.monotonic()
+                    if t_first_tok is None:
+                        t_first_tok = now
+                    chars_gen += chunk_chars
+                    if chars_gen >= 12 and now - last_speed_emit >= 0.45:
+                        elapsed = max(0.05, now - t_first_tok)
+                        est_tok = max(1, round(chars_gen / 3.8))
+                        yield "speed", {"tps": round(est_tok / elapsed, 1), "tokens": est_tok, "final": False}
+                        last_speed_emit = now
                 for tc in d.get("tool_calls") or []:
                     idx = tc.get("index")
                     if idx is None:
@@ -870,6 +948,11 @@ def _stream_chat(engine_port, messages, think, run, tools=None, effort=None):
                     yield "truncated", True
     finally:
         r.close()
+    if exact_tps or chars_gen > 0:
+        final_tok = exact_tokens or max(1, round(chars_gen / 3.8))
+        elapsed = max(0.05, time.monotonic() - (t_first_tok or time.monotonic()))
+        final_tps = exact_tps if (exact_tps and exact_tps > 0) else (final_tok / elapsed)
+        yield "speed", {"tps": round(final_tps, 1), "tokens": int(final_tok), "final": True}
     if indexed_calls:
         calls = [indexed_calls[i] for i in sorted(indexed_calls)] + calls
     yield "calls", calls
@@ -965,23 +1048,48 @@ def _previous_answer(messages):
 _ACTION_INTENT_RE = re.compile(
     r"(?:перечитаю|прочитаю|обновлю|исправлю|отредактирую|изменю|запущу|выполню|проверю|начинаю|"
     r"внесу\s+изменения|создам\s+файл|удалю|вырежу|посмотрю\s+файл|открою\s+файл|"
-    r"я\s+(?:ищу|использую\s+поиск|продолжаю|проверю|прочитаю|найду|открою|изменю|начинаю)|"
-    r"следующий\s+шаг\s*:|далее\s+я|"
+    r"я\s+(?:ищу|использую\s+поиск|продолжаю(?:\s+\w+)?|проверю|прочитаю|найду|открою|изменю|начинаю(?:\s+\w+)?)|"
+    r"ища\s+(?:тело|функц|код|файл)|мой\s+следующий\s+(?:ход|шаг)\s*:|следующий\s+шаг\s*:|далее\s+я|"
     r"теперь\s+я\s+(?:прочитаю|найду|изменю|исправлю|проверю|открою|поищу)|"
     r"мне\s+нужно\s+(?:проверить|прочитать|найти|изменить|открыть|изучить|посмотреть)|"
     r"\blet\s+me\s+(?:read|check|edit|update|fix|run|inspect|open|look|search|find|list)\b|"
     r"\bi(?:'ll|\s+will)\s+(?:now\s+)?(?:read|check|edit|update|fix|run|modify|write|create|remove|start|search|find|list|inspect|open|look|continue|proceed)\b|"
-    r"\bi(?:'m|\s+am)\s+(?:now\s+)?(?:reading|checking|editing|updating|searching|looking|modifying|starting)\b|"
+    r"\bi(?:'m|\s+am)\s+(?:now\s+)?(?:reading|checking|editing|updating|searching|looking|modifying|starting|continuing)\b|"
     r"\bi\s+need\s+to\s+(?:read|check|edit|update|fix|run|search|find|list|inspect|open|confirm|locate|modify)\b|"
     r"\bnext\s+(?:step|goal)\s*:|\bnow\s+(?:let's|i'll|i\s+will|i\s+am)\b|"
     r"\bstarting\s+the\s+(?:build|check|fix|edit|search)\b)",
     re.IGNORECASE,
 )
 
+_EDIT_REQ_RE = re.compile(
+    r"\b(?:continue|contine|fix|edit|implement|update|change|add|remove|replace|refactor|connect|wire)\b|"
+    r"продолж|давай|исправ|реализ|подключ|передел|измен|обнов|добав|сделай",
+    re.IGNORECASE,
+)
+
+_DONE_OR_ASK_RE = re.compile(
+    r"\b(?:done|completed|finished|applied|edited|updated|all tests pass|cannot|unable to)\b|"
+    r"готово|выполнено|исправлено|изменения\s+внесены|не\s+могу|не\s+удалось",
+    re.IGNORECASE,
+)
+
+
+def _is_edit_or_continue_request(text):
+    return bool(_EDIT_REQ_RE.search(str(text or "")))
+
+
+def _looks_like_finished_or_question(text):
+    t = str(text or "").strip()
+    if not t:
+        return True
+    if t.endswith("?") and not _ACTION_INTENT_RE.search(t):
+        return True
+    return bool(_DONE_OR_ASK_RE.search(t[-300:])) and not _ACTION_INTENT_RE.search(t[-400:])
+
 
 def _looks_like_unexecuted_action(text):
     """True when the model narrated that it is about to read/edit/run something and hit EOS without
-    emitting a tool_call (e.g. 'Перечитаю скрипт:' or '**Следующий шаг:** Поиск JS-обработчика...')."""
+    emitting a tool_call (e.g. 'Перечитаю скрипт:' or 'Я продолжаю чтение index.html, ища тело функции...')."""
     t = (text or "").strip()
     if not t:
         return False
@@ -1108,7 +1216,8 @@ def connect_mcp(project):
 
 
 def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=False, system_extra="", web=False,
-              mode=None, effort=None, lite=False, preview=False):
+              mode=None, effort=None, lite=False, preview=False,
+              initial_convo=None, initial_seen_reads=None, initial_findings=None, on_save=None):
     """True when the model finished; False when the loop ended on an error event (already emitted).
     `lite`: a tiny model — a short prompt and no tools, a plain chat that answers about what is attached.
     `preview`: the code editor asked for its Preview tab to be the page the browser tools drive."""
@@ -1125,6 +1234,16 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
     tools = Tools(project, run, emit, auto_edit, web, images=_images_endpoint(engine_port), mode=mode,
                   mcp_servers=mcp_servers, model=model, browser=browser,
                   vision=browser and sees_images(engine_port), preview=preview)
+    if initial_seen_reads and not any(
+        "trimmed earlier tool output" in str(m.get("content") or "")
+        for m in (initial_convo or []) if isinstance(m, dict)
+    ):
+        for entry in initial_seen_reads:
+            if isinstance(entry, (list, tuple)) and len(entry) == 3:
+                tools._seen_reads.add((str(entry[0]), int(entry[1]), int(entry[2])))
+    if initial_findings:
+        for item in initial_findings:
+            tools._add_finding(item)
     run.on_finish = tools.close
     if mcp_servers or mcp_failed:
         on = sum(len(s.enabled_tools()) for s in mcp_servers)
@@ -1149,196 +1268,228 @@ def run_agent(project, engine_port, messages, emit, run, think=False, auto_edit=
         system = {"role": "system",
                   "content": system_prompt(os.path.basename(project.root), system_extra, web, tools.mode,
                                            browser=tools.browser is not None)}
-    convo = [system] + messages
+    convo = [system] + (list(initial_convo) if initial_convo is not None else list(messages))
+    last_user_text = ""
+    for m in reversed(convo[1:]):
+        if m.get("role") == "user" and isinstance(m.get("content"), str):
+            last_user_text = m["content"]
+            break
     previous = _previous_answer(messages)
     check_echo, retries = bool(previous), 0            # only the first reply to a new message can be an echo
     plan_asked = False        # Plan mode asks for approval exactly once per run, right after the plan itself
     just_approved_plan = False
     nudges = 0
-    MAX_NUDGES = 4
+    MAX_NUDGES = 5
     read_only_streak = 0
+    edits_made = 0
     from harness import guard as loopguard   # (`guard` below: the echo check)
     recent, fails = [], loopguard.Failures()   # the same call again and again; the same tool failing on one target
     limit, step = MAX_STEPS, -1
-    while step + 1 < limit:
-        step += 1
-        _prune_old_tool_outputs(convo)
-        content, calls, held = [], [], []
-        truncated = False
-        guard = check_echo and retries < 2
+
+    def _persist():
+        if on_save is None:
+            return
         try:
-            for kind, value in _stream_chat(engine_port, convo, think, run, [] if lite else tools.schemas(), effort):
-                if kind == "calls":
-                    calls = value
-                    continue
-                if kind == "truncated":
-                    truncated = True
-                    continue
-                if kind == "note":
-                    emit({"type": "note", "text": value})
-                    continue
-                if kind == "content":
-                    content.append(value)
-                    if guard:
-                        # hold the text back while it is still a prefix of the previous answer: an echo is never shown
-                        text = "".join(content).strip()
-                        if previous.startswith(text) and len(text) < len(previous) + 1:
-                            held.append(value)
-                            continue
-                        guard = False
-                        for h in held:
-                            emit({"type": "delta", "text": h})
-                        held = []
-                        emit({"type": "delta", "text": value})
+            trimmed = any("trimmed earlier tool output" in str(m.get("content") or "")
+                          for m in convo[1:] if m.get("role") == "tool")
+            on_save(convo[1:], [] if trimmed else sorted(tools._seen_reads), tools._files_read, tools._files_edited,
+                    tools._findings)
+        except Exception:
+            pass
+
+    try:
+        while step + 1 < limit:
+            step += 1
+            _prune_old_tool_outputs(convo)
+            content, calls, held = [], [], []
+            truncated = False
+            guard = check_echo and retries < 2
+            try:
+                for kind, value in _stream_chat(engine_port, convo, think, run, [] if lite else tools.schemas(), effort):
+                    if kind == "calls":
+                        calls = value
                         continue
-                emit({"type": "delta" if kind == "content" else "reasoning", "text": value})
-        except RuntimeError as e:
-            low = str(e).lower()
-            if ("not enough free ram" in low or ("ram" in low and "limit" in low)) and _offer_raise_ram_limit(
-                engine_port, run, emit, step, str(e)
-            ):
-                step -= 1
-                continue
-            raise
-        if run.cancelled:
-            return True
-        if guard and held:
-            text = "".join(content).strip()
-            if text == previous and not calls and retries < 2:
-                # an exact echo: ask again, first with a note, then without the conversation that was copied
-                retries += 1
-                if retries == 1:
-                    convo = [system] + _echo_nudge(messages, previous)
-                else:
-                    convo = [system] + _echo_nudge(messages[-1:], previous)
-                continue
-            for h in held:                              # not an echo after all (or retries are used up): show it
-                emit({"type": "delta", "text": h})
-        check_echo = False
-        msg = {"role": "assistant", "content": "".join(content)}
-        if not calls:
-            # Plan mode: the plan itself is an approval, not the end of the run — once the model's final
-            # text is in, ask (same mechanism as any edit/write/run approval) and, if approved, keep going
-            # in this same run instead of making the user switch modes and type a new message.
-            if tools.mode == "plan" and not plan_asked and msg["content"].strip():
-                plan_asked = True
-                try:
-                    from harness import memory as _mem
-                    if _mem.save_plan(project.root, msg["content"]):
-                        emit({"type": "note", "text": "Plan saved to .llm/plan.md"})
-                except Exception:
-                    pass
-                pid = f"plan_{step}"
-                emit({"type": "approval", "id": pid, "kind": "plan", "path": ".llm/plan.md", "new": msg["content"]})
-                ans = run.wait("approval:" + pid)
-                if run.cancelled:
-                    return True
-                if ans and ans.get("approve"):
-                    tools.mode, tools.auto = "edit", True   # lifts PLAN_BLOCKED; edits auto-apply, commands still ask
-                    convo[0] = {"role": "system",
-                               "content": system_prompt(os.path.basename(project.root), system_extra, web, tools.mode,
-                                                        browser=tools.browser is not None)}
-                    convo.append(msg)
-                    convo.append({"role": "user",
-                                  "content": "The plan is approved. Execute step 1 right now by calling the appropriate tool (read_file, edit_file, write_file, or run). Do not repeat the plan."})
-                    just_approved_plan = True
-                    nudges = 0
-                    emit({"type": "note", "text": "Plan approved — continuing with edits."})
-                    continue
-            # If the engine hit the output/RAM token limit and cut off the reply (e.g. RAM guard capped output to
-            # 16 tokens mid-tool-call), offer to raise the limit in-chat before stopping.
-            if truncated and not calls:
-                if _offer_raise_ram_limit(engine_port, run, emit, step, "Output was cut off by the RAM/token limit."):
+                    if kind == "truncated":
+                        truncated = True
+                        continue
+                    if kind == "speed":
+                        emit({"type": "speed", "tps": value["tps"], "tokens": value["tokens"], "final": value["final"]})
+                        continue
+                    if kind == "note":
+                        emit({"type": "note", "text": value})
+                        continue
+                    if kind == "content":
+                        content.append(value)
+                        if guard:
+                            # hold the text back while it is still a prefix of the previous answer: an echo is never shown
+                            text = "".join(content).strip()
+                            if previous.startswith(text) and len(text) < len(previous) + 1:
+                                held.append(value)
+                                continue
+                            guard = False
+                            for h in held:
+                                emit({"type": "delta", "text": h})
+                            held = []
+                            emit({"type": "delta", "text": value})
+                            continue
+                    emit({"type": "delta" if kind == "content" else "reasoning", "text": value})
+            except RuntimeError as e:
+                low = str(e).lower()
+                if ("not enough free ram" in low or ("ram" in low and "limit" in low)) and _offer_raise_ram_limit(
+                    engine_port, run, emit, step, str(e)
+                ):
                     step -= 1
                     continue
-                emit({"type": "error", "message": "Output was cut off by the token/RAM limit (a tool call could not "
-                                                  "finish). Compact the chat, close other apps, or switch to a smaller model."})
-                return False
-            # Local models often announce their next tool action ('Перечитаю скрипт:', 'Обновлю функцию:')
-            # and stop without emitting a tool_call. Nudge them automatically instead of stranding the user.
-            if (not lite and tools.mode != "plan" and nudges < MAX_NUDGES
-                    and (just_approved_plan or _looks_like_unexecuted_action(msg["content"]))):
-                nudges += 1
-                just_approved_plan = False
-                convo.append(msg)
-                convo.append({"role": "user",
-                              "content": "Do not narrate next steps or invent tool output. Call the next tool (search, read_file, edit_file, write_file, or run) right now to continue automatically."})
-                continue
-            convo.append(msg)
-            return True
-        just_approved_plan = False
-        nudges = 0
-        msg["tool_calls"] = [{"id": c.get("id") or f"call_{step}_{i}", "type": "function", "function": c["function"]}
-                             for i, c in enumerate(calls)]
-        convo.append(msg)
-        for c in msg["tool_calls"]:
-            name = c["function"]["name"]
-            try:
-                args = json.loads(c["function"].get("arguments") or "{}")
-            except ValueError:
-                args = {}
-            if not isinstance(args, dict):
-                args = {}
-            shown_args = {k: _short(str(v), 1200 if k == "command" else 120)
-                          for k, v in args.items() if k not in ("content", "old", "new")}
-            if name == "edit_file":
-                old_n = len(str(args.get("old") or "").splitlines())
-                new_n = len(str(args.get("new") or "").splitlines())
-                shown_args["changes"] = f"+{new_n}/-{old_n} lines"
-            elif name == "write_file":
-                cnt = len(str(args.get("content") or "").splitlines())
-                shown_args["changes"] = f"{cnt} lines"
-            emit({"type": "tool", "id": c["id"], "name": name, "category": CATEGORY.get(name, "other"),
-                  "args": shown_args})
-            key = loopguard.call_key(name, args)
-            if loopguard.same_calls(recent, key):
-                for rest in msg["tool_calls"][msg["tool_calls"].index(c):]:
-                    convo.append({"role": "tool", "tool_call_id": rest["id"],
-                                  "content": "error: the same call came three times in a row; stopped"})
-                emit({"type": "error", "message": f"The assistant made the same {name} call three times in a row, so "
-                                                  f"it was stopped. Say how to go on."})
-                return False
-            recent.append(key)
-            result = tools.call(name, args, c["id"])
-            failed = result.startswith("error:")
-            streak = fails.record(name, args, failed)
-            if streak >= loopguard.STOP_FAILS:
-                emit({"type": "tool_result", "id": c["id"], "name": name, "ok": False,
-                      "summary": _short(result.split("\n", 1)[0], 160),
-                      "output": _short(result, 4000)})
-                convo.append({"role": "tool", "tool_call_id": c["id"], "content": result})
-                for rest in msg["tool_calls"][msg["tool_calls"].index(c) + 1:]:
-                    convo.append({"role": "tool", "tool_call_id": rest["id"], "content": "not run: the turn was stopped"})
-                emit({"type": "error", "message": f"{name} failed {streak} times in a row on "
-                                                  f"{fails.key[1] or 'the same target'}, so the assistant was stopped "
-                                                  f"instead of retrying. The last error: {_short(result, 300)}"})
-                return False
-            if streak >= loopguard.WARN_FAILS:
-                result += loopguard.Failures.note(name, fails.key[1], streak)
-            emit({"type": "tool_result", "id": c["id"], "name": name, "ok": not result.startswith("error:"),
-                  "summary": _short(result.split("\n", 1)[0], 160),
-                  "output": _short(result, 4000)})
-            if tools.mode == "plan" and not plan_asked and step >= 7:
-                result += ("\n\n[You have explored enough — stop calling exploration tools and present your concise "
-                           "numbered plan now so the user can approve it and editing can begin.]")
-            convo.append({"role": "tool", "tool_call_id": c["id"], "content": result})
-            if name in tools.browser_tools:
-                limit = max(limit, MAX_STEPS_BROWSER)
+                raise
             if run.cancelled:
                 return True
-        step_tools = [c["function"]["name"] for c in msg["tool_calls"]]
-        if any(t in ("edit_file", "write_file", "run") for t in step_tools):
-            read_only_streak = 0
-        elif step_tools and all(t in ("list_dir", "search", "read_file") for t in step_tools):
-            read_only_streak += 1
-            if tools.mode != "plan" and read_only_streak in (10, 16) and convo and convo[-1].get("role") == "tool":
-                convo[-1]["content"] += (
-                    f"\n\n[You have spent {read_only_streak} steps exploring without making edits. Stop re-scanning "
-                    f"files you already saw and apply your first concrete edit with edit_file/write_file now, or explain "
-                    f"briefly what is blocking you.]"
+            if guard and held:
+                text = "".join(content).strip()
+                if text == previous and not calls and retries < 2:
+                    # an exact echo: ask again, first with a note, then without the conversation that was copied
+                    retries += 1
+                    if retries == 1:
+                        convo = [system] + _echo_nudge(messages, previous)
+                    else:
+                        convo = [system] + _echo_nudge(messages[-1:], previous)
+                    continue
+                for h in held:                              # not an echo after all (or retries are used up): show it
+                    emit({"type": "delta", "text": h})
+            check_echo = False
+            msg = {"role": "assistant", "content": "".join(content)}
+            if not calls:
+                # Plan mode: the plan itself is an approval, not the end of the run — once the model's final
+                # text is in, ask (same mechanism as any edit/write/run approval) and, if approved, keep going
+                # in this same run instead of making the user switch modes and type a new message.
+                if tools.mode == "plan" and not plan_asked and msg["content"].strip():
+                    plan_asked = True
+                    try:
+                        from harness import memory as _mem
+                        if _mem.save_plan(project.root, msg["content"]):
+                            emit({"type": "note", "text": "Plan saved to .llm/plan.md"})
+                    except Exception:
+                        pass
+                    pid = f"plan_{step}"
+                    emit({"type": "approval", "id": pid, "kind": "plan", "path": ".llm/plan.md", "new": msg["content"]})
+                    ans = run.wait("approval:" + pid)
+                    if run.cancelled:
+                        return True
+                    if ans and ans.get("approve"):
+                        tools.mode, tools.auto = "edit", True   # lifts PLAN_BLOCKED; edits auto-apply, commands still ask
+                        convo[0] = {"role": "system",
+                                   "content": system_prompt(os.path.basename(project.root), system_extra, web, tools.mode,
+                                                            browser=tools.browser is not None)}
+                        convo.append(msg)
+                        convo.append({"role": "user",
+                                      "content": "The plan is approved. Execute step 1 right now by calling the appropriate tool (read_file, edit_file, write_file, or run). Do not repeat the plan."})
+                        just_approved_plan = True
+                        nudges = 0
+                        emit({"type": "note", "text": "Plan approved — continuing with edits."})
+                        continue
+                # If the engine hit the output/RAM token limit and cut off the reply (e.g. RAM guard capped output to
+                # 16 tokens mid-tool-call), offer to raise the limit in-chat before stopping.
+                if truncated and not calls:
+                    if _offer_raise_ram_limit(engine_port, run, emit, step, "Output was cut off by the RAM/token limit."):
+                        step -= 1
+                        continue
+                    emit({"type": "error", "message": "Output was cut off by the token/RAM limit (a tool call could not "
+                                                      "finish). Compact the chat, close other apps, or switch to a smaller model."})
+                    return False
+                # Local models often announce their next tool action ('Перечитаю скрипт:', 'Я продолжаю чтение...')
+                # or stop mid-task without emitting a tool_call. Nudge automatically instead of stranding the user.
+                mid_task_pause = (
+                    edits_made == 0
+                    and _is_edit_or_continue_request(last_user_text)
+                    and not _looks_like_finished_or_question(msg["content"])
                 )
-        if tools.shots:
-            _show_shots(convo, tools.shots)
-            tools.shots = []
-    emit({"type": "error", "message": f"stopped after {limit} steps — send “continue” to let it go on"})
-    return False
+                if (not lite and tools.mode != "plan" and nudges < MAX_NUDGES
+                        and (just_approved_plan or _looks_like_unexecuted_action(msg["content"]) or mid_task_pause)):
+                    nudges += 1
+                    just_approved_plan = False
+                    convo.append(msg)
+                    convo.append({"role": "user",
+                                  "content": "Do not narrate next steps or invent tool output. Call the next tool (search, read_file, edit_file, write_file, or run) right now to continue automatically."})
+                    continue
+                convo.append(msg)
+                return True
+            just_approved_plan = False
+            nudges = 0
+            msg["tool_calls"] = [{"id": c.get("id") or f"call_{step}_{i}", "type": "function", "function": c["function"]}
+                                 for i, c in enumerate(calls)]
+            convo.append(msg)
+            for c in msg["tool_calls"]:
+                name = c["function"]["name"]
+                try:
+                    args = json.loads(c["function"].get("arguments") or "{}")
+                except ValueError:
+                    args = {}
+                if not isinstance(args, dict):
+                    args = {}
+                shown_args = {k: _short(str(v), 1200 if k == "command" else 120)
+                              for k, v in args.items() if k not in ("content", "old", "new")}
+                if name == "edit_file":
+                    old_n = len(str(args.get("old") or "").splitlines())
+                    new_n = len(str(args.get("new") or "").splitlines())
+                    shown_args["changes"] = f"+{new_n}/-{old_n} lines"
+                elif name == "write_file":
+                    cnt = len(str(args.get("content") or "").splitlines())
+                    shown_args["changes"] = f"{cnt} lines"
+                emit({"type": "tool", "id": c["id"], "name": name, "category": CATEGORY.get(name, "other"),
+                      "args": shown_args})
+                key = loopguard.call_key(name, args)
+                if loopguard.same_calls(recent, key):
+                    for rest in msg["tool_calls"][msg["tool_calls"].index(c):]:
+                        convo.append({"role": "tool", "tool_call_id": rest["id"],
+                                      "content": "error: the same call came three times in a row; stopped"})
+                    emit({"type": "error", "message": f"The assistant made the same {name} call three times in a row, so "
+                                                      f"it was stopped. Say how to go on."})
+                    return False
+                recent.append(key)
+                result = tools.call(name, args, c["id"])
+                failed = result.startswith("error:")
+                if name in ("edit_file", "write_file") and not failed:
+                    edits_made += 1
+                streak = fails.record(name, args, failed)
+                if streak >= loopguard.STOP_FAILS:
+                    emit({"type": "tool_result", "id": c["id"], "name": name, "ok": False,
+                          "summary": _short(result.split("\n", 1)[0], 160),
+                          "output": _short(result, 4000)})
+                    convo.append({"role": "tool", "tool_call_id": c["id"], "content": result})
+                    for rest in msg["tool_calls"][msg["tool_calls"].index(c) + 1:]:
+                        convo.append({"role": "tool", "tool_call_id": rest["id"], "content": "not run: the turn was stopped"})
+                    emit({"type": "error", "message": f"{name} failed {streak} times in a row on "
+                                                      f"{fails.key[1] or 'the same target'}, so the assistant was stopped "
+                                                      f"instead of retrying. The last error: {_short(result, 300)}"})
+                    return False
+                if streak >= loopguard.WARN_FAILS:
+                    result += loopguard.Failures.note(name, fails.key[1], streak)
+                emit({"type": "tool_result", "id": c["id"], "name": name, "ok": not result.startswith("error:"),
+                      "summary": _short(result.split("\n", 1)[0], 160),
+                      "output": _short(result, 4000)})
+                if tools.mode == "plan" and not plan_asked and step >= 7:
+                    result += ("\n\n[You have explored enough — stop calling exploration tools and present your concise "
+                               "numbered plan now so the user can approve it and editing can begin.]")
+                convo.append({"role": "tool", "tool_call_id": c["id"], "content": result})
+                if name in tools.browser_tools:
+                    limit = max(limit, MAX_STEPS_BROWSER)
+                if run.cancelled:
+                    return True
+            step_tools = [c["function"]["name"] for c in msg["tool_calls"]]
+            if any(t in ("edit_file", "write_file", "run") for t in step_tools):
+                read_only_streak = 0
+            elif step_tools and all(t in ("list_dir", "search", "read_file") for t in step_tools):
+                read_only_streak += 1
+                if tools.mode != "plan" and read_only_streak in (6, 12) and convo and convo[-1].get("role") == "tool":
+                    convo[-1]["content"] += (
+                        f"\n\n[You have spent {read_only_streak} steps exploring without making edits. Stop re-scanning "
+                        f"— make your first concrete edit with edit_file/write_file now, or explain briefly what is blocking you.]"
+                    )
+            if tools.shots:
+                _show_shots(convo, tools.shots)
+                tools.shots = []
+            _persist()
+        emit({"type": "error", "message": f"stopped after {limit} steps — send “continue” to let it go on"})
+        return False
+    finally:
+        _prune_old_tool_outputs(convo, budget_chars=36000, keep_recent=6)
+        _persist()

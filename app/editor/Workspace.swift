@@ -169,7 +169,10 @@ final class Workspace: ObservableObject {
     var onAsk: (() -> Void)?                  // set by the shell: switch to the assistant and focus the composer
     @Published var bottomVisible = false
     @Published var bottomTab = "problems"
-    @Published var leftTab = 0                // 0 Files, 1 Changes (the IDE layout's left column)
+    @Published var leftTab = 0                // 0 Files, 1 Changes (shared by IDE left column and Chat right column)
+    @Published var chatRightPanelVisible: Bool = UserDefaults.standard.object(forKey: "editor.chat.rightVisible") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(chatRightPanelVisible, forKey: "editor.chat.rightVisible") }
+    }
     @Published var palette: [PaletteItem]?      // the command palette: set while it is shown
     @Published var terminalTabs = TerminalTabs()
     private var terminals: [Int: TerminalSession] = [:]      // by the tab's serial number

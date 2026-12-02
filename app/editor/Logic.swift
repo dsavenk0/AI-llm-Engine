@@ -12,6 +12,7 @@ enum AgentEvent: Equatable {
     case approval(id: String, kind: String, path: String?, old: String?, new: String?, command: String?, dangerous: String?)
     case question(id: String, question: String, options: [String])
     case toolResult(id: String, name: String, ok: Bool, summary: String, output: String)
+    case speed(tps: Double, tokens: Int, final: Bool)
     case imageProgress(id: String, text: String)      // preparation / model download / diffusion stage
     case webProgress(id: String, stage: String, detail: String, read: Int, found: Int, state: String)
                                                       // web research: planning / searching / reading / checking / done
@@ -49,6 +50,9 @@ enum AgentEvent: Equatable {
         case "tool_result":
             return .toolResult(id: s("id") ?? "", name: s("name") ?? "", ok: obj["ok"] as? Bool ?? true,
                                summary: s("summary") ?? "", output: s("output") ?? "")
+        case "speed":
+            return .speed(tps: obj["tps"] as? Double ?? 0, tokens: obj["tokens"] as? Int ?? 0,
+                          final: obj["final"] as? Bool ?? false)
         case "image_progress":
             return .imageProgress(id: s("id") ?? "", text: s("text") ?? "Creating image…")
         case "image": return s("path").map { .image(id: s("id") ?? "", path: $0, prompt: s("prompt") ?? "") }

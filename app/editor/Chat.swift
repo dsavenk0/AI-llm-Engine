@@ -65,6 +65,8 @@ struct ChatItem: Identifiable, Codable, Equatable {
     var resolved: String?                 // what the user decided / answered
     var imagePath: String?                // image: project-relative file of a generated picture
     var imageState: ImageCardState?        // optional so chats saved by older builds keep decoding
+    var tps: Double? = nil                // generation speed (tok/s) recorded on assistant reply
+    var tokenCount: Int? = nil
 }
 
 struct ChatSession: Identifiable, Codable {
@@ -108,11 +110,14 @@ final class ChatStore: ObservableObject {
     @Published var currentID: UUID?
     @Published var busy = false
     @Published var elapsedSec = 0
+    @Published var liveTPS: Double? = nil
+    @Published var liveTokens: Int = 0
     @Published var activeTool: String?
     @Published var lastActivityKind: String?
     private var runStartIndex = 0         // where the active run's items begin, for `planPhase` below
     private var runStartedAt: Date?
     private var statusTask: Task<Void, Never>?
+    private var pendingResetContext = false
     @Published var think: Bool {
         didSet { UserDefaults.standard.set(think, forKey: "agentThink") }
     }
@@ -514,29 +519,36 @@ final class ChatStore: ObservableObject {
 
     @Published var compacting = false
 
-    /// Replaces everything before the last two user turns with a short note the model writes.
+    /// Replaces earlier turns (or the whole conversation if <= 2 user turns) with a compact summary and resets SSD context.
     func compact() {
         guard !busy, !compacting else { return }
+        guard items.count >= 2 else { ws.say(L("Nothing to compact yet", "Пока нечего сжимать")); return }
         let users = items.indices.filter { items[$0].kind == .user }
-        guard users.count > 2 else { ws.say("The conversation is still short — nothing to compact"); return }
-        let tailStart = users[users.count - 2]
+        let keepTurns = users.count > 2 ? 2 : (users.count == 2 ? 1 : 0)
+        let tailStart = keepTurns == 0 ? items.count : users[users.count - keepTurns]
         let history = plainHistory()
+        guard history.count >= 2 else { ws.say(L("Nothing to compact yet", "Пока нечего сжимать")); return }
+        let chatID = currentID?.uuidString ?? ""
         compacting = true
         Task {
             defer { compacting = false }
             struct Result: Decodable { let summary: String; let folded: Int }
             do {
-                let r: Result = try await ws.backend.request("POST", "/api/compact",
-                                                              body: ["messages": history, "keep_user_turns": 2])
-                guard !r.summary.isEmpty else { ws.say("Nothing to compact"); return }
+                let r: Result = try await ws.backend.request(
+                    "POST", "/api/compact",
+                    body: ["messages": history, "keep_user_turns": keepTurns, "chat_id": chatID]
+                )
+                guard !r.summary.isEmpty else { ws.say(L("Nothing to compact", "Нечего сжимать")); return }
                 mutate { s in
-                    guard tailStart <= s.items.count else { return }
+                    let idx = min(tailStart, s.items.count)
                     let note = ChatItem(kind: .assistant, text: "**Earlier conversation (compacted)**\n\n" + r.summary)
-                    s.items.replaceSubrange(0..<tailStart, with: [note])
+                    s.items.replaceSubrange(0..<idx, with: [note])
                 }
+                pendingResetContext = true
                 save()
-                ws.say("Compacted \(r.folded) messages")
-            } catch { ws.say("Could not compact: \(error.localizedDescription)", bad: true) }
+                ws.say(L("Context compacted (\(r.folded) messages)", "Контекст сжат (\(r.folded) сообщ.)"))
+            } catch { ws.say(L("Could not compact: \(error.localizedDescription)",
+                               "Не удалось сжать: \(error.localizedDescription)"), bad: true) }
         }
     }
 
@@ -755,17 +767,33 @@ final class ChatStore: ObservableObject {
         runStartIndex = current?.items.count ?? 0
         runGen += 1
         let myGen = runGen
+        let reset = pendingResetContext
+        pendingResetContext = false
+        liveTPS = nil; liveTokens = 0
         busy = true
         startStatusPolling()
-        task = Task { await self.run(gen: myGen, history: history, attached: attached, inline: inline, pictures: pictures, active: active) }
+        task = Task {
+            await self.run(gen: myGen, history: history, attached: attached, inline: inline,
+                           pictures: pictures, active: active, resetContext: reset)
+        }
+    }
+
+    private func effectiveEffortAndThink() -> (Bool, String?) {
+        let supported = ws.engine?.thinking_supported ?? false
+        guard supported else { return (false, nil) }
+        guard think else { return (false, nil) }
+        let levels = ws.remoteURL == nil ? (ws.engine?.efforts ?? []) : []
+        if levels.isEmpty { return (true, nil) }
+        if let e = effort, levels.contains(e) { return (true, e) }
+        return (true, levels.first)
     }
 
     private func run(gen: Int, history: [[String: String]], attached: [String], inline: [InlineFile], pictures: [Picture],
-                     active: [String: Any]? = nil) async {
+                     active: [String: Any]? = nil, resetContext: Bool = false) async {
         var wasCancelled = false
         defer {
             if gen == runGen {
-                busy = false; stopStatusPolling(); runID = nil; ws.preview.driven = false; save()
+                busy = false; liveTPS = nil; liveTokens = 0; stopStatusPolling(); runID = nil; ws.preview.driven = false; save()
                 if !wasCancelled, !queuedMessages.isEmpty {
                     let next = queuedMessages.removeFirst()
                     send(next)
@@ -774,13 +802,14 @@ final class ChatStore: ObservableObject {
         }
         // nil unless this chat ticked libraries or has files of its own: then the request is what it always was
         let knowledge = currentID.flatMap { id in current?.knowledgeChoice.requestField(chatID: id.uuidString) }
+        let (effThink, effLevel) = effectiveEffortAndThink()
         do {
             let stream = ws.backend.agent(messages: history, attachments: attached,
                                           inline: inline.map { ["name": $0.name, "text": $0.text] },
                                           images: pictures.map { ["name": $0.name, "data": $0.dataURL] },
-                                          think: think, autoEdit: autoEdit, web: web,
-                                          mode: mode.rawValue, effort: think ? effort : nil, active: active,
-                                          knowledge: knowledge)
+                                          think: effThink, autoEdit: autoEdit, web: web,
+                                          mode: mode.rawValue, effort: effLevel, active: active,
+                                          knowledge: knowledge, chatID: currentID?.uuidString, resetContext: resetContext)
             for try await ev in stream {
                 guard gen == runGen else { wasCancelled = true; return }
                 apply(ev)
@@ -798,6 +827,7 @@ final class ChatStore: ObservableObject {
         task?.cancel()
         task = nil
         busy = false
+        liveTPS = nil; liveTokens = 0
         stopStatusPolling()
         runID = nil
         ws.preview.driven = false
@@ -836,10 +866,15 @@ final class ChatStore: ObservableObject {
         runStartIndex = current?.items.count ?? 0
         runGen += 1
         let myGen = runGen
+        pendingResetContext = false
+        liveTPS = nil; liveTokens = 0
         busy = true
         startStatusPolling()
         let history = plainHistory()
-        task = Task { await self.run(gen: myGen, history: history, attached: [], inline: [], pictures: [], active: nil) }
+        task = Task {
+            await self.run(gen: myGen, history: history, attached: [], inline: [],
+                           pictures: [], active: nil, resetContext: true)
+        }
     }
 
     /// One web-research step in the person's language: what is being done and on what.
@@ -954,6 +989,7 @@ final class ChatStore: ObservableObject {
                 s.items[s.items.count - 1].reasoning += t
             case .tool(let id, let name, let category, let args):
                 activeTool = name; lastActivityKind = "tool"
+                liveTPS = nil; liveTokens = 0
                 if !lastIs(.activity) { s.items.append(ChatItem(kind: .activity)) }
                 let n = s.items.count - 1
                 s.items[n].counts.add(category: category)
@@ -1020,6 +1056,13 @@ final class ChatStore: ObservableObject {
                     _ = applyImage(ev)
                 }
                 if !ok, !lastIs(.error) { s.items.append(ChatItem(kind: .error, text: summary)) }
+            case .speed(let tps, let tokens, let final):
+                if tps > 0 { liveTPS = tps }
+                if tokens > 0 { liveTokens = tokens }
+                if final, tps > 0, let i = s.items.lastIndex(where: { $0.kind == .assistant }) {
+                    s.items[i].tps = tps
+                    if tokens > 0 { s.items[i].tokenCount = tokens }
+                }
             case .webProgress(_, let stage, let detail, let read, let found, let state):
                 activeTool = stage == "done" ? nil : "web"
                 lastActivityKind = stage == "done" ? nil : "web"
@@ -1401,6 +1444,13 @@ struct ChatItemView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        if let tps = item.tps, tps > 0 {
+                            Spacer(minLength: 4)
+                            let tokStr = (item.tokenCount ?? 0) > 0 ? " · \(item.tokenCount!) tok" : ""
+                            Text("\(String(format: "%.1f", tps)) tok/s\(tokStr)")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(.secondary.opacity(0.7))
+                        }
                     }
                     .padding(.top, 2)
                 }
@@ -1814,6 +1864,12 @@ private struct LiveStatusRow: View {
                     .font(.system(size: 12, weight: .medium, design: .monospaced))
                     .foregroundColor(st.fraction != nil ? Palette.accent : .secondary)
                     .lineLimit(1)
+                if let tps = store.liveTPS, tps > 0 {
+                    Text("· \(String(format: "%.1f", tps)) tok/s")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(Palette.accent.opacity(0.9))
+                        .monospacedDigit()
+                }
                 if let t = elapsedText {
                     Text("· \(t)")
                         .font(.system(size: 11, design: .monospaced))

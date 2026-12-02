@@ -928,9 +928,101 @@ class TestStuckAgent(Base):
             f.write(lines)
         ScriptedEngine.script = [
             [call(i + 1, "read_file", {"path": "scan.txt", "start": i + 1, "end": i + 2})]
-            for i in range(10)
+            for i in range(6)
         ] + [[text("done")]]
         ev = self.agent("keep scanning", mode="auto")
         self.assertEqual(ev[-1]["type"], "done")
-        last_tool_msg = [m["content"] for m in ScriptedEngine.seen[10]["messages"] if m["role"] == "tool"][-1]
-        self.assertIn("spent 10 steps exploring without making edits", last_tool_msg)
+        last_tool_msg = [m["content"] for m in ScriptedEngine.seen[6]["messages"] if m["role"] == "tool"][-1]
+        self.assertIn("spent 6 steps exploring without making edits", last_tool_msg)
+
+    def test_gemma_present_continuous_and_mid_task_pause_are_nudged(self):
+        self.assertTrue(agentloop._looks_like_unexecuted_action(
+            "Я продолжаю чтение index.html, ища тело функции updateSystemState()."
+        ))
+        ScriptedEngine.script = [
+            [text("Анализ: функция возвращает 1 и требует правки.")],
+            [call(1, "edit_file", {"path": "src/app.py", "old": "return 1", "new": "return 2"})],
+            [text("Готово.")],
+        ]
+        ev = self.agent("продолжай", mode="auto")
+        self.assertEqual(ev[-1]["type"], "done")
+        self.assertIn("return 2", self.read("src/app.py"))
+
+    def test_speed_event_emits_tps_and_tokens(self):
+        ScriptedEngine.script = [[
+            {"choices": [{"delta": {"content": "hello world this is fast"}}],
+             "timings": {"decode_tps": 31.5, "completion_tokens": 12}}
+        ]]
+        ev = self.agent("say hi")
+        speeds = [e for e in ev if e["type"] == "speed" and e.get("final")]
+        self.assertEqual(len(speeds), 1)
+        self.assertEqual(speeds[0]["tps"], 31.5)
+        self.assertEqual(speeds[0]["tokens"], 12)
+
+    def test_ssd_context_persists_across_continue_and_model_switch_and_dedups_reads(self):
+        ScriptedEngine.health = {"model": "model-A"}
+        ScriptedEngine.script = [
+            [call(1, "read_file", {"path": "src/app.py"}), call(2, "search", {"pattern": "return 1"})],
+            [text("Inspected app.py.")],
+        ]
+        ev1 = self.agent("inspect app", chat_id="chat-ssd-1")
+        self.assertEqual(ev1[-1]["type"], "done")
+        ctx_path = os.path.join(self.root, ".llm", "context", "chat-ssd-1.json")
+        self.assertTrue(os.path.isfile(ctx_path))
+        with open(ctx_path) as f:
+            saved_ctx = json.load(f)
+        self.assertTrue(any("read src/app.py" in x for x in saved_ctx.get("findings", [])))
+
+        ScriptedEngine.seen.clear()
+        ScriptedEngine.health = {"model": "model-B"}
+        ScriptedEngine.script = [
+            [call(3, "read_file", {"path": "src/app.py"})],
+            [call(4, "search", {"pattern": "return 1"}), call(5, "search", {"pattern": "return 1"})],
+            [text("Continued cleanly.")],
+        ]
+        ev2 = self.agent(
+            messages=[
+                {"role": "user", "content": "inspect app"},
+                {"role": "assistant", "content": "Inspected app.py."},
+                {"role": "user", "content": "continue"},
+            ],
+            chat_id="chat-ssd-1",
+            mode="auto",
+        )
+        self.assertEqual(ev2[-1]["type"], "done")
+        first_seen_b = ScriptedEngine.seen[0]["messages"]
+        self.assertIn("Switched model: model-A -> model-B", first_seen_b[0]["content"])
+        self.assertIn("Saved SSD working context", first_seen_b[0]["content"])
+        self.assertTrue(any(m.get("role") == "tool" and "def run():" in m.get("content", "") for m in first_seen_b))
+        dedup_msg = [m["content"] for m in ScriptedEngine.seen[1]["messages"] if m["role"] == "tool"][-1]
+        self.assertIn("Already read src/app.py lines 1–2", dedup_msg)
+        dedup_search_msg = [m["content"] for m in ScriptedEngine.seen[2]["messages"] if m["role"] == "tool"][-1]
+        self.assertIn("Already searched 'return 1'", dedup_search_msg)
+
+        ScriptedEngine.seen.clear()
+        ScriptedEngine.script = [[text("Fresh start.")]]
+        ev3 = self.agent("fresh", chat_id="chat-ssd-1", reset_context=True)
+        self.assertEqual(ev3[-1]["type"], "done")
+        fresh_msgs = ScriptedEngine.seen[0]["messages"]
+        self.assertFalse(any(m.get("role") == "tool" for m in fresh_msgs))
+
+    def test_compact_handles_short_turn_and_clears_ssd_context(self):
+        ScriptedEngine.health = {"model": "model-A"}
+        ScriptedEngine.script = [[text("Long findings.")]]
+        self.agent("analyze", chat_id="chat-cmp-1")
+        ctx_path = os.path.join(self.root, ".llm", "context", "chat-cmp-1.json")
+        self.assertTrue(os.path.isfile(ctx_path))
+
+        ScriptedEngine.script = [[text("Summary of findings.")]]
+        code, res = self.post("/api/compact", {
+            "messages": [
+                {"role": "user", "content": "analyze"},
+                {"role": "assistant", "content": "Long findings."},
+            ],
+            "keep_user_turns": 0,
+            "chat_id": "chat-cmp-1",
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual(res["summary"], "Summary of findings.")
+        self.assertEqual(res["folded"], 2)
+        self.assertFalse(os.path.exists(ctx_path))

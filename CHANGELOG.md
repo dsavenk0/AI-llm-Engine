@@ -5,9 +5,10 @@ All notable changes to AI-llm-Engine. Dates are 2026. Russian version: [CHANGELO
 ## Unreleased
 
 ### Added
-- **Live model activity status in LLM Editor:** while the assistant is working, the chat shows what the model is
-  actually doing — prompt prefill percentage, token progress and bar, thinking, active tool name, generating, or
-  waiting for approval — with an elapsed timer, instead of a silent spinner.
+- **Live model activity status & generation speed in LLM Editor:** while the assistant is working, the chat shows what
+  the model is actually doing — prompt prefill percentage, token progress and bar, thinking, active tool name,
+  live generation speed (`tok/s`), or waiting for approval — with an elapsed timer, instead of a silent spinner, and
+  records final speed (`tok/s` and token count) on completed assistant replies.
 - **Model-switch divider in chat:** switching models (from the editor, LLMBar or CLI) inserts a subtle wavy
   `Switched to <model>` divider in the conversation and saves it with the chat.
 - **Unified chat history across Editor, CLI, Voice and Browser Extension:** all four share `LLMBar/sessions/*.jsonl`
@@ -16,9 +17,15 @@ All notable changes to AI-llm-Engine. Dates are 2026. Russian version: [CHANGELO
 - **Plan Mode `.llm/plan.md` memory & clarifying dialog:** Plan Mode analyzes the project first, clarifies details
   via a modal dialog when needed, saves approved plans to `.llm/plan.md` (and reloads them on future turns), and asks
   explicit approval before executing.
-- **In-chat RAM limit expansion:** when a prompt hits the memory guard, the assistant asks directly in chat to raise
-  the limit, updates the live engine cap (`POST /v1/memory/limit`) without restarting the model (and saves it to
-  `.llm/config.json`), and automatically retries the step.
+- **Direct Effort switcher in the composer, Chat-mode Files/Changes panel toggle, and clickable context compaction:**
+  when the loaded MLX or GGUF model supports reasoning/effort, a 1-click *Effort* pill appears directly on the
+  composer toolbar (and labeled capsules inside the modes popover) while unsupported models clamp effort off; Chat mode
+  lets you hide/show the right sidebar and switch between `Files` and `Changes` without opening an inline code preview;
+  and clicking the context-usage ring now reliably compacts even short 1–2 turn chats and clears saved SSD state.
+- **Persistent SSD working context across turns & model switches (`.llm/context/`):** saves repaired tool history,
+  inspected/edited file lists, and key findings on disk per chat so resuming via `"continue"` or switching models mid-task
+  reuses prior findings instead of re-scanning unchanged files from scratch, while deduplicating unchanged `read_file`
+  and `search` calls.
 - **Queued & forced messages while busy, quick-reply arrow shortcuts, Copy/Reply actions & context menus, collapsible trace trees, `Bash` IN/OUT cards, and floating scroll-to-bottom button:**
   queue follow-up messages (`Queue`, or Enter while busy) or interrupt and send immediately (`Now` ⚡); click
   contextual quick-reply pills (`Continue →`, `Summarize progress →`, `Try another approach →`) when paused or
@@ -27,6 +34,9 @@ All notable changes to AI-llm-Engine. Dates are 2026. Russian version: [CHANGELO
   exploration/reasoning runs grouped into one collapsible tree (`AgentTraceGroup`); expandable `Bash` `IN` / `OUT` cards
   (plus clickable `OUT` previews on other tools) showing actual commands and stdout/stderr; and a floating `↓` button
   when scrolled up.
+- **In-chat RAM limit expansion:** when a prompt hits the memory guard, the assistant asks directly in chat to raise
+  the limit, updates the live engine cap (`POST /v1/memory/limit`) without restarting the model (and saves it to
+  `.llm/config.json`), and automatically retries the step.
 - **File menu like VS Code's** in the code editor: New Text File (⌘N, an `untitled.txt` in the project), New File…
   (⌃⌥⌘N, any path, folders made), Open… (⌘O: a file — inside the project it opens in a tab, outside its folder
   becomes the project), Open Recent, Save As… (⇧⌘S) and Revert File. New Chat moves to ⌥⌘N. A new file never

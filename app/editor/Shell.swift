@@ -205,6 +205,14 @@ private struct Toolbar: View {
             }.menuStyle(.borderlessButton).fixedSize().help("Where the assistant's model runs")
             .sheet(isPresented: $showRemote) { RemoteSheet(ws: ws, shown: $showRemote) }
             .onAppear { Task { await ws.loadInstalled() } }
+            if ws.mode == .chat {
+                Button { ws.chatRightPanelVisible.toggle() } label: { Image(systemName: "sidebar.right") }
+                    .buttonStyle(.plain)
+                    .foregroundColor(ws.chatRightPanelVisible ? Palette.accent : .secondary)
+                    .help(ws.chatRightPanelVisible
+                          ? L("Hide files/changes panel", "Скрыть панель файлов и изменений")
+                          : L("Show files/changes panel", "Показать панель файлов и изменений"))
+            }
             Button { ws.bottomVisible.toggle() } label: { Image(systemName: "rectangle.bottomthird.inset.filled") }
                 .buttonStyle(.plain).foregroundColor(Palette.accent)          // the same accent as the Modules menu beside it
                 .help("Problems and terminal (⌘J)")
@@ -467,9 +475,11 @@ private struct ChatLayout: View {
                         else { Text("The assistant module is switched off (Modules menu)").foregroundColor(.secondary)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity) }
                     }.frame(minWidth: 360, maxWidth: .infinity)
-                    SplitHandle(axis: .columns, size: $rightWidth, range: 240...max(240, g.size.width - left - 360 - 14),
-                                growsWithDrag: false, key: "editor.chat.right")
-                    ChatRightPanel(ws: ws, modules: modules).frame(width: right)
+                    if ws.chatRightPanelVisible || (ws.activeTab != nil && ws.activeTab?.kind != .file) {
+                        SplitHandle(axis: .columns, size: $rightWidth, range: 240...max(240, g.size.width - left - 360 - 14),
+                                    growsWithDrag: false, key: "editor.chat.right")
+                        ChatRightPanel(ws: ws, modules: modules).frame(width: right)
+                    }
                 }
             }
         }
@@ -493,23 +503,29 @@ private struct ChatRightPanel: View {
                 Divider()
                 TabContent(ws: ws, tab: t)
             }
-        } else if let f = ws.active {
-            VStack(spacing: 0) {
-                HStack {
-                    Button { ws.activePath = nil } label: { Image(systemName: "chevron.left") }.buttonStyle(.plain)
-                    Text(PathTools.displayName(f.path)).bold().lineLimit(1)
-                    DirtyMark(file: f)
-                    Spacer()
-                    Button { ws.save() } label: { Image(systemName: "square.and.arrow.down") }.buttonStyle(.plain).help("Save (⌘S)")
-                    Button { ws.attach(f.path) } label: { Image(systemName: "paperclip") }.buttonStyle(.plain).help("Attach to the next message")
-                    Button { ws.mode = .ide } label: { Image(systemName: "arrow.up.right.square") }.buttonStyle(.plain).help("Open in the editor layout")
-                    Button { ws.closeFile(f.path) } label: { Image(systemName: "xmark") }.buttonStyle(.plain)
-                }.padding(8)
-                Divider()
-                EditorSurface(ws: ws, file: f)
-            }
         } else {
-            FilesModuleView(ws: ws)
+            VStack(spacing: 0) {
+                HStack(spacing: 6) {
+                    if modules.isOn(.git) {
+                        Picker("", selection: $ws.leftTab) {
+                            Text(L("Files", "Файлы")).tag(0)
+                            Text(L("Changes", "Изменения")).tag(1)
+                        }
+                        .pickerStyle(.segmented).labelsHidden()
+                    } else {
+                        Text(L("Files", "Файлы")).font(.caption.weight(.semibold)).foregroundColor(.secondary)
+                        Spacer()
+                    }
+                    Button { ws.chatRightPanelVisible = false } label: {
+                        Image(systemName: "sidebar.right").font(.caption)
+                    }
+                    .buttonStyle(.plain).foregroundColor(.secondary)
+                    .help(L("Hide panel", "Скрыть панель"))
+                }.padding(6)
+                Divider()
+                if ws.leftTab == 0 || !modules.isOn(.git) { FilesModuleView(ws: ws) } else { GitModuleView(ws: ws) }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
     }
 }

@@ -920,12 +920,44 @@ class Handler(BaseHTTPRequestHandler):
             elif knowledge:
                 extra += "\n\n" + knowledge["text"]
                 emit(knowledge_event(knowledge))
+            chat_id = str(body.get("chat_id") or "").strip()
+            reset_context = bool(body.get("reset_context"))
+            initial_convo = None
+            initial_seen_reads = None
+            initial_findings = None
+            on_save = None
+            if chat_id:
+                from harness import memory as _mem
+                if reset_context:
+                    _mem.clear_context(P.root, chat_id)
+                cur_model = str((self._engine_info() or {}).get("model") or "")
+                in_users = sum(1 for m in msgs if m.get("role") == "user")
+                saved = None if reset_context else _mem.load_context(P.root, chat_id)
+                if saved and saved.get("convo") and in_users >= int(saved.get("user_count") or 0):
+                    repaired = _mem.repair_convo(saved["convo"])
+                    last_u = dict(msgs[-1])
+                    if not (repaired and repaired[-1].get("role") == "user"
+                            and repaired[-1].get("content") == last_u.get("content")
+                            and in_users == int(saved.get("user_count") or 0)):
+                        repaired.append(last_u)
+                    initial_convo = repaired
+                    initial_seen_reads = saved.get("seen_reads") or []
+                    initial_findings = saved.get("findings") or []
+                    extra += _mem.context_findings_block(saved, cur_model=cur_model)
+                on_save = lambda c, seen, fr, fe, fn=(): _mem.save_context(
+                    P.root, chat_id, c, model=cur_model, user_count=in_users,
+                    seen_reads=seen, files_read=fr, files_edited=fe, findings=fn,
+                )
             finished = agentloop.run_agent(P, self.server.endpoint, msgs, emit, run, think=bool(body.get("think")),
                                            auto_edit=bool(body.get("auto_edit")), system_extra=extra,
                                            web=bool(body.get("web")), mode=body.get("mode"),
                                            effort=effort if re.fullmatch(r"[a-z]{2,10}", str(effort or "")) else None,
                                            lite=agentloop.is_tiny(self.server.endpoint),
-                                           preview=bool(body.get("preview")))
+                                           preview=bool(body.get("preview")),
+                                           initial_convo=initial_convo,
+                                           initial_seen_reads=initial_seen_reads,
+                                           initial_findings=initial_findings,
+                                           on_save=on_save)
             if finished:
                 emit({"type": "done"})
         except RuntimeError as e:
@@ -1078,18 +1110,24 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, {"ok": True, "output": out, "git": P.git_status()})
 
     def api_compact(self, P, q, body):
-        """{messages: [{role, content}…], keep_user_turns} → {summary, folded}: a note that replaces everything
-        before the last N user turns (the same two-stage logic the terminal agent uses, harness/compact.py)."""
+        """{messages: [{role, content}…], keep_user_turns, chat_id} → {summary, folded}: a note that replaces
+        everything before the last N user turns (the same logic the terminal agent uses, harness/compact.py)."""
         from harness import compact
         history = [{"role": m["role"], "content": str(m.get("content") or "")} for m in (body.get("messages") or [])
                    if isinstance(m, dict) and m.get("role") in ("user", "assistant")]
-        keep = max(1, min(6, int(body.get("keep_user_turns") or compact.KEEP_USER_TURNS)))
+        raw_keep = body.get("keep_user_turns")
+        keep = compact.KEEP_USER_TURNS if raw_keep is None else max(0, min(6, int(raw_keep)))
         msgs = [{"role": "system", "content": "-"}] + history
-        cut = compact._tail_start(msgs, keep)
+        cut = len(msgs) if keep == 0 else compact._tail_start(msgs, keep)
+        if cut <= 1 and len(history) >= 2:
+            cut = len(msgs)
         if cut <= 1:
             return self._json(200, {"summary": "", "folded": 0})
         summary = agentloop.complete(self.server.endpoint, [
             {"role": "user", "content": compact.SUMMARY_PROMPT + compact.transcript(msgs[1:cut])}], max_tokens=900)
+        if body.get("chat_id"):
+            from harness import memory as _mem
+            _mem.clear_context(P.root, str(body["chat_id"]))
         return self._json(200, {"summary": summary, "folded": cut - 1})
 
     def api_chat(self, P, q, body):

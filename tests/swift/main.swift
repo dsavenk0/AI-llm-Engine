@@ -36,6 +36,8 @@ eq(AgentEvent.parse(line: #"data: {"type":"question","id":"q","question":"Which?
    .question(id: "q", question: "Which?", options: ["a", "b"]), "question")
 eq(AgentEvent.parse(line: #"data: {"type":"tool_result","id":"c1","name":"search","ok":false,"summary":"error: x","output":"full traceback"}"#),
    .toolResult(id: "c1", name: "search", ok: false, summary: "error: x", output: "full traceback"), "tool_result")
+eq(AgentEvent.parse(line: #"data: {"type":"speed","tps":29.4,"tokens":120,"final":true}"#),
+   .speed(tps: 29.4, tokens: 120, final: true), "speed event")
 eq(AgentEvent.parse(line: #"data: {"type":"done"}"#), .done, "done")
 eq(AgentEvent.parse(line: #"data: {"type":"error","message":"boom"}"#), .error("boom"), "error")
 check(AgentEvent.parse(line: "data: [DONE]") == nil, "[DONE] is not an event")

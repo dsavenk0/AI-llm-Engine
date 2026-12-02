@@ -116,8 +116,11 @@ class Engine(DecodeLoop):
             self.eos.add(im_end)
         self.im_start = self.tok.token_id("<|im_start|>")
         self.image_token = self.config.get("image_token_id")
-        self.efforts = jang.get("reasoning", {}).get("supported_reasoning_efforts") or []
-        self.supports_thinking = "enable_thinking" in self.tok.template_source
+        tpl_src = self.tok.template_source
+        self.efforts = jang.get("reasoning", {}).get("supported_reasoning_efforts") or (
+            ["low", "medium", "high"] + (["xhigh"] if "xhigh" in tpl_src else []) if "reasoning_effort" in tpl_src else []
+        )
+        self.supports_thinking = "enable_thinking" in tpl_src or "reasoning_effort" in tpl_src
         # thinking=None means "what the model's own template does"; True/False is the user's choice
         self.thinking_default = bool(self.supports_thinking and template_thinks_by_default(
             lambda: self.tok.render([{"role": "user", "content": "hi"}])))

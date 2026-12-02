@@ -247,13 +247,16 @@ final class Backend: @unchecked Sendable {
     func agent(messages: [[String: String]], attachments: [String], inline: [[String: String]] = [],
                images: [[String: String]] = [], think: Bool, autoEdit: Bool,
                web: Bool = false, mode: String? = nil, effort: String? = nil,
-               active: [String: Any]? = nil, knowledge: [String: Any]? = nil) -> AsyncThrowingStream<AgentEvent, Error> {
+               active: [String: Any]? = nil, knowledge: [String: Any]? = nil,
+               chatID: String? = nil, resetContext: Bool = false) -> AsyncThrowingStream<AgentEvent, Error> {
         var body: [String: Any] = ["messages": messages, "attachments": attachments, "inline": inline, "images": images,
                                    "think": think, "auto_edit": autoEdit, "web": web,
                                    // the assistant's browser tools drive this editor's Preview tab (PageDriver)
                                    "preview": true,
                                    "mode": mode ?? (autoEdit ? "edit" : "manual"),
-                                   "effort": effort ?? "", "active": active ?? [:]]
+                                   "effort": effort ?? "", "active": active ?? [:],
+                                   "reset_context": resetContext]
+        if let chatID, !chatID.isEmpty { body["chat_id"] = chatID }
         if let knowledge { body["knowledge"] = knowledge }        // absent when Knowledge is off for the chat
         let request = Result { try make("POST", "/api/agent", body: body) }
         return AsyncThrowingStream { cont in
