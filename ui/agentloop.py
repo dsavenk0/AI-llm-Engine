@@ -532,29 +532,54 @@ class Tools:
             self._seen_paths[os.path.basename(rel)] = rel
 
     def _resolve_read_path(self, path):
-        """Resolve `path`; if a bare filename (e.g. `index.html`) was passed instead of its subfolder path,
-        auto-resolve it when a previously seen or unique source match exists."""
+        """Resolve `path`; if a bare filename (e.g. `index.html`) or HTML/import-relative subpath
+        (e.g. `modules/module-state.js`) was passed instead of its full project path, auto-resolve it
+        relative to recently inspected folders or via a unique suffix match in the project."""
         try:
             full = self.P.resolve(path)
             self._remember_path(full)
             return full, path, None
         except FileNotFoundError:
             raw = str(path or "").strip()
-            if raw and "/" not in raw and "\\" not in raw:
-                seen = self._seen_paths.get(raw)
+            norm = raw.replace("\\", "/")
+            while norm.startswith("./"):
+                norm = norm[2:]
+            if not norm or norm.startswith("/") or ".." in norm.split("/"):
+                raise
+            if "/" not in norm:
+                seen = self._seen_paths.get(norm)
                 if seen:
                     cand = self.P.resolve(seen, must_exist=False)
                     if os.path.exists(cand):
                         self._remember_path(cand)
                         return cand, seen, f"[resolved '{raw}' -> '{seen}'; use '{seen}' in future calls]\n"
-                if hasattr(self.P, "find_by_name"):
-                    matches = self.P.find_by_name(raw, limit=5)
-                    preferred = [m for m in matches if not m.startswith(("build/", "dist/"))] or matches
-                    if len(preferred) == 1:
-                        found = preferred[0]
-                        cand = self.P.resolve(found)
-                        self._remember_path(cand)
-                        return cand, found, f"[resolved '{raw}' -> '{found}'; use '{found}' in future calls]\n"
+            # Check relative to directories of recently read/edited files (e.g. `<script src="modules/x.js">` in prototype/index.html).
+            seen_dirs = []
+            for rf in list(reversed(self._files_read)) + list(reversed(self._files_edited)):
+                d = os.path.dirname(rf)
+                if d and d not in seen_dirs:
+                    seen_dirs.append(d)
+            for d in seen_dirs:
+                cand_rel = d + "/" + norm
+                try:
+                    cand = self.P.resolve(cand_rel)
+                except (OSError, PermissionError):
+                    continue
+                if os.path.exists(cand):
+                    self._remember_path(cand)
+                    return cand, cand_rel, f"[resolved '{raw}' -> '{cand_rel}'; use '{cand_rel}' in future calls]\n"
+            # Fall back to a unique suffix match across the project.
+            if hasattr(self.P, "find_by_name"):
+                base = os.path.basename(norm)
+                matches = self.P.find_by_name(base, limit=10)
+                if "/" in norm:
+                    matches = [m for m in matches if m == norm or m.endswith("/" + norm)]
+                preferred = [m for m in matches if not m.startswith(("build/", "dist/"))] or matches
+                if len(preferred) == 1:
+                    found = preferred[0]
+                    cand = self.P.resolve(found)
+                    self._remember_path(cand)
+                    return cand, found, f"[resolved '{raw}' -> '{found}'; use '{found}' in future calls]\n"
             raise
 
     def read_file(self, path, start=None, end=None, **_):
@@ -644,34 +669,35 @@ class Tools:
         return prefix + "\n".join(out)
 
     def edit_file(self, path, old, new, _call_id="", **_):
-        full = self.P.resolve(path)
+        full, resolved_path, note = self._resolve_read_path(path)
         self._remember_path(full)
         try:
             with open(full, encoding="utf-8") as f:
                 text = f.read()
         except UnicodeDecodeError:
-            return f"error: {path} is not UTF-8 text; it is not edited (saving would damage it)"
+            return f"error: {resolved_path} is not UTF-8 text; it is not edited (saving would damage it)"
         from harness import edits
-        lazy = edits.lazy_error(new, old, path)
+        lazy = edits.lazy_error(new, old, resolved_path)
         if lazy:
             return f"error: {lazy}"
         try:
-            updated, how = edits.apply(text, old, new, path)
+            updated, how = edits.apply(text, old, new, resolved_path)
         except edits.EditError as e:
             return f"error: {e}"
         # the card shows the snippet; a forgiven match shows the file's real before/after (the diff view trims it)
         shown_old, shown_new = (text, updated) if how else (old, new)
         if not self._approve(_call_id, "edit", path=self.P.rel(full), old=shown_old, new=shown_new):
             return "the user rejected this edit"
-        self.P.write(path, updated)
+        self.P.write(resolved_path, updated)
         rel_written = self.P.rel(full)
         self._seen_reads = {r for r in self._seen_reads if r[0] != rel_written}
         self._seen_searches.clear()
         if rel_written not in self._files_edited:
             self._files_edited.append(rel_written)
         self._add_finding(f"edited {rel_written}")
-        return (f"edited {path}" + (f" (the snippet matched when {how} was ignored)" if how else "")
-                + edits.report(path, text, updated))
+        return ((note or "") + f"edited {rel_written}"
+                + (f" (the snippet matched when {how} was ignored)" if how else "")
+                + edits.report(rel_written, text, updated))
 
     def write_file(self, path, content, _call_id="", **_):
         from harness import edits

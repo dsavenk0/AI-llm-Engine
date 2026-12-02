@@ -1114,3 +1114,18 @@ class TestStuckAgent(Base):
         sent = ScriptedEngine.seen[0]["messages"]
         self.assertFalse(any("<tool_call|>" in str(m.get("content") or "") for m in sent))
         self.assertFalse(any("[Tools used:" in str(m.get("content") or "") for m in sent))
+
+    def test_relative_subpath_auto_resolves_for_read_and_edit(self):
+        sub = os.path.join(self.root, "packages", "ui", "prototype", "modules")
+        os.makedirs(sub, exist_ok=True)
+        with open(os.path.join(sub, "module-state.js"), "w") as f:
+            f.write("export const state = 1;\n")
+        ScriptedEngine.script = [
+            [call(1, "read_file", {"path": "modules/module-state.js"})],
+            [call(2, "edit_file", {"path": "modules/module-state.js", "old": "state = 1", "new": "state = 2"})],
+            [text("Updated.")],
+        ]
+        ev = self.agent("update module-state", mode="auto")
+        self.assertEqual(ev[-1]["type"], "done")
+        self.assertTrue(all(e["ok"] for e in ev if e["type"] == "tool_result"))
+        self.assertIn("state = 2", self.read("packages/ui/prototype/modules/module-state.js"))
